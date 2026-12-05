@@ -290,9 +290,11 @@ export default function LinkBioPageView({ bio, mode = 'embedded', onBackToEditor
           )}
         </div>
 
-        <p className="mt-8 text-[11px] font-medium" style={{ color: theme.mutedText }}>
-          Built with Quadra
-        </p>
+        {!bio.hideBranding && (
+          <p className="mt-8 text-[11px] font-medium" style={{ color: theme.mutedText }}>
+            Powered by Quadra
+          </p>
+        )}
       </div>
     </div>
   )

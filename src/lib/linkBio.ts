@@ -53,6 +53,7 @@ export interface LinkBioData {
   contactPhone: string
   contactOrg: string
   customHostedUrl: string
+  hideBranding?: boolean
 }
 
 export interface BioThemeMeta {
@@ -690,7 +691,7 @@ export function buildBioStandaloneHtml(bio: LinkBioData): string {
     <div class="links">
       ${linksHtml}
     </div>
-    <footer>Built with Quadra</footer>
+    ${bio.hideBranding ? '' : '<footer><a href="/" style="color:inherit;text-decoration:none;font-weight:600;opacity:.85">Powered by Quadra</a></footer>'}
   </main>
 </body>
 </html>`

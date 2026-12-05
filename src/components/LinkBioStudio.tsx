@@ -21,6 +21,8 @@ import type {
   PublishedBioRecord,
 } from '../lib/linkBio'
 import { fitsInQr, byteLength, capacityFor } from '../lib/payload'
+import { FREE_MAX_BIO_LINKS, hasAgencyFeatures, hasProFeatures } from '../lib/access'
+import type { AccessSession } from '../lib/access'
 import { useQrSvgMarkup, svgStringToPngBlob } from '../hooks/useQrSvgMarkup'
 import { triggerBlobDownload } from '../hooks/useQrCode'
 
@@ -28,6 +30,9 @@ interface Props {
   bio: LinkBioData
   shareUrl: string
   published: PublishedBioRecord | null
+  session: AccessSession
+  onSessionChange: (next: AccessSession) => void
+  onRequestUnlock: () => void
   onPublishedChange: (next: PublishedBioRecord | null) => void
   onChange: (next: LinkBioData) => void
   onPreviewFullScreen: () => void
@@ -69,12 +74,19 @@ export default function LinkBioStudio({
   bio,
   shareUrl,
   published,
+  session,
+  onSessionChange,
+  onRequestUnlock,
   onPublishedChange,
   onChange,
   onPreviewFullScreen,
   onOpenInQrStudio,
   onCreateBusinessCardFromBio,
 }: Props) {
+  const isPro = hasProFeatures(session.tier)
+  const isAgency = hasAgencyFeatures(session.tier)
+  const enabledLinksCount = bio.links.filter((l) => l.enabled).length
+  const freeLinkCapReached = !isPro && enabledLinksCount >= FREE_MAX_BIO_LINKS
   const [rightTab, setRightTab] = useState<'phone' | 'share'>('phone')
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const [kvConfigured, setKvConfigured] = useState<boolean | null>(null)
@@ -122,12 +134,23 @@ export default function LinkBioStudio({
   const qrSvg = useQrSvgMarkup(targetQrUrl, bio.accentColor || activeTheme.defaultAccent, Boolean(targetQrUrl && qrFits))
 
   function updateLink(id: string, partial: Partial<BioLinkItem>) {
+    if (partial.enabled === true && !isPro) {
+      const current = bio.links.find((l) => l.id === id)
+      if (current && !current.enabled && enabledLinksCount >= FREE_MAX_BIO_LINKS) {
+        onRequestUnlock()
+        return
+      }
+    }
     patch({
       links: bio.links.map((l) => (l.id === id ? { ...l, ...partial } : l)),
     })
   }
 
   function addLink() {
+    if (!isPro && enabledLinksCount >= FREE_MAX_BIO_LINKS) {
+      onRequestUnlock()
+      return
+    }
     const nextId = `link-${Date.now().toString(36)}`
     patch({
       links: [
@@ -428,9 +451,23 @@ export default function LinkBioStudio({
               onClick={addLink}
               className="rounded-xl bg-brand px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-brand-deep"
             >
-              + Add link
+              {freeLinkCapReached
+                ? `Free limit (${FREE_MAX_BIO_LINKS}/${FREE_MAX_BIO_LINKS}) · Unlock Pro`
+                : '+ Add link'}
             </button>
           </div>
+          {!isPro && (
+            <p className="mt-2 text-xs text-muted">
+              Free plan includes up to {FREE_MAX_BIO_LINKS} active links ({enabledLinksCount}/{FREE_MAX_BIO_LINKS} used).{' '}
+              <button
+                type="button"
+                onClick={onRequestUnlock}
+                className="font-semibold text-brand underline underline-offset-2 hover:text-brand-deep"
+              >
+                Unlock Pro for unlimited links
+              </button>
+            </p>
+          )}
 
           <div className="mt-4 space-y-3">
             {bio.links.map((item, idx) => (
@@ -627,7 +664,29 @@ export default function LinkBioStudio({
             </div>
           </div>
 
-          <div className="mt-4 border-t border-line/70 pt-4">
+          <div className="mt-4 space-y-4 border-t border-line/70 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-subtle/40 px-3.5 py-2.5">
+              <div>
+                <p className="text-xs font-semibold text-ink">Remove “Powered by Quadra” badge</p>
+                <p className="text-[11px] text-muted">Included with Pro & Agency Passes.</p>
+              </div>
+              {isPro ? (
+                <CheckField
+                  label="Hide badge"
+                  checked={Boolean(bio.hideBranding)}
+                  onChange={(hideBranding) => patch({ hideBranding })}
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={onRequestUnlock}
+                  className="rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-deep"
+                >
+                  Unlock Pro
+                </button>
+              )}
+            </div>
+
             <TextField
               label="Custom hosted URL (optional)"
               type="url"
@@ -696,6 +755,46 @@ export default function LinkBioStudio({
 
                 {kvConfigured ? (
                   <>
+                    {isAgency && session.ownedSlugs.length > 0 && (
+                      <div className="rounded-lg border border-line bg-surface p-2">
+                        <p className="mb-1.5 text-[11px] font-semibold text-muted">
+                          Client pages ({session.ownedSlugs.length} / {session.maxPages})
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {session.ownedSlugs.map((s) => (
+                            <button
+                              key={s}
+                              type="button"
+                              onClick={async () => {
+                                const res = await fetch(`/api/bio/load/${s}`)
+                                if (res.ok) {
+                                  const loaded = (await res.json()) as {
+                                    slug: string
+                                    url: string
+                                    bio: LinkBioData
+                                  }
+                                  onChange(loaded.bio)
+                                  setSlugInput(loaded.slug)
+                                  onPublishedChange({
+                                    slug: loaded.slug,
+                                    url: loaded.url,
+                                    editToken: published?.editToken ?? '',
+                                  })
+                                  setStatus({ ok: true, text: `Loaded /u/${loaded.slug} into editor.` })
+                                }
+                              }}
+                              className={`rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                                slugInput === s
+                                  ? 'bg-brand text-white'
+                                  : 'bg-subtle text-ink hover:bg-brand-soft hover:text-brand'
+                              }`}
+                            >
+                              /u/{s}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <div className="flex items-center gap-1.5">
                       <span className="rounded-lg border border-line bg-surface px-2 py-1.5 font-mono text-[11px] text-muted">
                         /u/
@@ -732,6 +831,7 @@ export default function LinkBioStudio({
                               slug?: string
                               url?: string
                               editToken?: string
+                              ownedSlugs?: string[]
                               error?: string
                             }
                             if (!res.ok || !data.slug || !data.url || !data.editToken) {
@@ -739,6 +839,9 @@ export default function LinkBioStudio({
                               return
                             }
                             onPublishedChange({ slug: data.slug, url: data.url, editToken: data.editToken })
+                            if (Array.isArray(data.ownedSlugs)) {
+                              onSessionChange({ ...session, ownedSlugs: data.ownedSlugs })
+                            }
                             setStatus({ ok: true, text: `Published live at /u/${data.slug}` })
                           } catch {
                             setStatus({ ok: false, text: 'Network error while publishing.' })
@@ -775,7 +878,11 @@ export default function LinkBioStudio({
                                   headers: { 'x-edit-token': published.editToken },
                                 })
                                 if (res.ok) {
+                                  const delData = (await res.json().catch(() => ({}))) as { ownedSlugs?: string[] }
                                   onPublishedChange(null)
+                                  if (Array.isArray(delData.ownedSlugs)) {
+                                    onSessionChange({ ...session, ownedSlugs: delData.ownedSlugs })
+                                  }
                                   setStatus({ ok: true, text: 'Unpublished hosted page.' })
                                 } else {
                                   setStatus({ ok: false, text: 'Could not unpublish page.' })

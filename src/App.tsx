@@ -7,6 +7,10 @@ import HistoryPanel from './components/HistoryPanel'
 import BusinessCardStudio from './components/BusinessCardStudio'
 import LinkBioStudio from './components/LinkBioStudio'
 import LinkBioPageView from './components/LinkBioPageView'
+import UnlockModal from './components/UnlockModal'
+import AdminCodesModal from './components/AdminCodesModal'
+import { DEFAULT_ACCESS_SESSION, hasProFeatures } from './lib/access'
+import type { AccessSession } from './lib/access'
 import { DEFAULT_DATA, buildPayload, byteLength, capacityFor, fitsInQr } from './lib/payload'
 import type { DataByType, QrType } from './lib/payload'
 import { DEFAULT_STYLE, toSafetyInput } from './lib/style'
@@ -65,6 +69,39 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspaceMode>('qr')
   const [externalBioView, setExternalBioView] = useState<LinkBioData | null>(initialExternalBio)
   const [liveBioPreview, setLiveBioPreview] = useState(false)
+  const [session, setSession] = useState<AccessSession>(DEFAULT_ACCESS_SESSION)
+  const [unlockModalOpen, setUnlockModalOpen] = useState(false)
+  const [adminModalOpen, setAdminModalOpen] = useState(false)
+  const [inviteCodePrefill, setInviteCodePrefill] = useState('')
+
+  useEffect(() => {
+    fetch('/api/auth/me')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: AccessSession | null) => {
+        if (data && typeof data.tier === 'string') setSession(data)
+      })
+      .catch(() => {
+        // Running offline or without Worker API
+      })
+
+    const params = new URLSearchParams(window.location.search)
+    const codeParam = params.get('code')
+    if (codeParam) {
+      setInviteCodePrefill(codeParam)
+      setUnlockModalOpen(true)
+      params.delete('code')
+      const qs = params.toString()
+      window.history.replaceState(null, '', window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash)
+    }
+  }, [])
+
+  const handleLogout = useCallback(async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined)
+    setSession((prev) => ({
+      ...DEFAULT_ACCESS_SESSION,
+      authEnabled: prev.authEnabled,
+    }))
+  }, [])
 
   // QR Studio state
   const [type, setType] = useState<QrType>(() => initialDraft?.type ?? 'url')
@@ -352,6 +389,47 @@ export default function App() {
                 Install
               </button>
             )}
+            {session.tier === 'admin' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setAdminModalOpen(true)}
+                  className="rounded-lg bg-brand px-2.5 py-1.5 text-xs font-semibold text-white shadow-2xs hover:bg-brand-deep sm:px-3"
+                >
+                  Pass Codes
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-muted hover:border-ink hover:text-ink"
+                >
+                  Sign out
+                </button>
+              </>
+            ) : session.authenticated ? (
+              <>
+                <span className="hidden rounded-lg bg-ok-bg px-2.5 py-1 text-xs font-semibold text-ok sm:inline-block">
+                  {session.tier === 'agency'
+                    ? `Agency (${session.ownedSlugs.length}/${session.maxPages})`
+                    : 'Pro Pass'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-muted hover:border-ink hover:text-ink"
+                >
+                  Sign out
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setUnlockModalOpen(true)}
+                className="rounded-lg border border-brand/40 bg-brand-soft px-2.5 py-1.5 text-xs font-semibold text-brand transition-colors hover:bg-brand hover:text-white sm:px-3"
+              >
+                Unlock Pro
+              </button>
+            )}
             {workspace === 'qr' && (
               <>
                 <button
@@ -498,6 +576,8 @@ export default function App() {
           <BusinessCardStudio
             card={card}
             linkBioShareUrl={linkBioShareUrl}
+            isPro={hasProFeatures(session.tier)}
+            onRequestUnlock={() => setUnlockModalOpen(true)}
             onChange={setCard}
             onOpenInQrStudio={openPayloadInQrStudio}
             onGoToLinkBio={() => setWorkspace('bio')}
@@ -511,6 +591,9 @@ export default function App() {
             bio={bio}
             shareUrl={linkBioShareUrl}
             published={publishedBio}
+            session={session}
+            onSessionChange={setSession}
+            onRequestUnlock={() => setUnlockModalOpen(true)}
             onPublishedChange={handlePublishedChange}
             onChange={setBio}
             onPreviewFullScreen={() => setLiveBioPreview(true)}
@@ -519,6 +602,17 @@ export default function App() {
           />
         </main>
       )}
+
+      <UnlockModal
+        open={unlockModalOpen}
+        initialCode={inviteCodePrefill}
+        onClose={() => setUnlockModalOpen(false)}
+        onUnlocked={(nextSession) => setSession(nextSession)}
+      />
+      <AdminCodesModal
+        open={adminModalOpen}
+        onClose={() => setAdminModalOpen(false)}
+      />
 
       <footer className="no-print mx-auto max-w-6xl border-t border-line/70 px-4 py-8 text-xs text-muted sm:px-6 sm:text-sm">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

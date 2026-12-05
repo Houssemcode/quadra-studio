@@ -1,5 +1,5 @@
 {
-  "name": "quadra",
+  "name": "quadra-studio",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-05",
   "assets": {
@@ -8,8 +8,7 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/u/*"]
   }
-  // To host user Link-in-Bio pages at /u/<slug>, create a KV namespace:
-  //   npx wrangler kv namespace create BIO_KV
-  // Then uncomment and paste your namespace id below:
-  // ,"kv_namespaces": [{ "binding": "BIO_KV", "id": "YOUR_KV_NAMESPACE_ID" }]
+  // Paste your 32-character KV Namespace ID from Cloudflare Dashboard
+  // (Storage & Databases -> KV) or `npx wrangler kv namespace list`:
+  // ,"kv_namespaces": [{ "binding": "BIO_KV", "id": "PASTE_32_CHAR_NAMESPACE_ID_HERE" }]
 }
