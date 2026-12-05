@@ -97,7 +97,7 @@ export default function BusinessCardStudio({
   const backSvg = useMemo(() => buildCardSvgString('back', card, qrSvgMarkup), [card, qrSvgMarkup])
 
   const dims = cardDimensions(card.orientation)
-  const exportScale = 2 // 2100x1200 (600 DPI equivalent for 3.5x2 in print)
+  const exportScale = isPro ? 2 : 1 // 2x (600 DPI) for Pass Holders, 1x standard for Free Front PNG
 
   const fileSlug = useMemo(() => {
     const raw = (card.fullName || card.company || 'quadra-card').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
@@ -672,7 +672,7 @@ export default function BusinessCardStudio({
                   {publishing
                     ? 'Saving…'
                     : !isPro
-                      ? 'Publish to /c/slug (Pass Required)'
+                      ? '🔒 Publish to /c/slug (Pass Required)'
                       : editingSlug
                         ? 'Save Changes to /c/' + editingSlug
                         : 'Publish Digital Card'}
@@ -690,76 +690,70 @@ export default function BusinessCardStudio({
               </div>
             </div>
 
-            {!isPro ? (
-              <div className="rounded-xl border border-brand/30 bg-brand-soft/60 p-3.5 text-center space-y-2">
-                <p className="text-xs font-bold text-ink">
-                  Pro Pass required for print-ready exports
-                </p>
-                <p className="text-[11px] leading-relaxed text-muted">
-                  Unlock 600 DPI PNG, vector SVG, ZIP print packs, and print-shop proofs with a Pro or Agency code.
-                </p>
-                <button
-                  type="button"
-                  onClick={onRequestUnlock}
-                  className="w-full rounded-xl bg-brand px-4 py-2.5 text-xs font-semibold text-white shadow-xs hover:bg-brand-deep"
-                >
-                  Enter Pro / Agency Pass Code
-                </button>
-              </div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={downloadZipPack}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3 text-sm font-semibold text-white shadow-xs transition-all hover:bg-brand-deep active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-line disabled:text-muted"
-                >
-                  {busy === 'zip' ? 'Packaging print files…' : 'Download Print Pack (.zip · PNG + SVG)'}
-                </button>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => downloadPng('front')}
-                    className="rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
-                  >
-                    {busy === 'png-front' ? 'Exporting…' : 'Front PNG'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => downloadPng('back')}
-                    className="rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
-                  >
-                    {busy === 'png-back' ? 'Exporting…' : 'Back PNG'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => downloadSvg('front')}
-                    className="rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
-                  >
-                    Front SVG (Vector)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => downloadSvg('back')}
-                    className="rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
-                  >
-                    Back SVG (Vector)
-                  </button>
-                </div>
-              </>
-            )}
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => (isPro ? downloadZipPack() : onRequestUnlock())}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand px-4 py-3 text-sm font-semibold text-white shadow-xs transition-all hover:bg-brand-deep active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-line disabled:text-muted"
+            >
+              <span>
+                {busy === 'zip'
+                  ? 'Packaging print files…'
+                  : isPro
+                    ? 'Download Both Sides (.zip · PNG + SVG)'
+                    : 'Download Both Sides (.zip)'}
+              </span>
+              {!isPro && (
+                <span className="rounded-full bg-white/20 px-2 py-0.5 text-[10px] font-bold">
+                  🔒 Pro
+                </span>
+              )}
+            </button>
 
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                disabled={!isPro}
-                onClick={() => window.print()}
-                className="rounded-xl border border-line bg-surface px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={busy !== null}
+                onClick={() => downloadPng('front')}
+                className="rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
               >
-                Print card proof
+                {busy === 'png-front' ? 'Exporting…' : isPro ? 'Front PNG (Hi-Res)' : 'Front PNG (Free)'}
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => (isPro ? downloadPng('back') : onRequestUnlock())}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
+              >
+                <span>{busy === 'png-back' ? 'Exporting…' : 'Back PNG'}</span>
+                {!isPro && <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand">🔒</span>}
+              </button>
+              <button
+                type="button"
+                onClick={() => (isPro ? downloadSvg('front') : onRequestUnlock())}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
+              >
+                <span>Front SVG</span>
+                {!isPro && <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand">🔒</span>}
+              </button>
+              <button
+                type="button"
+                onClick={() => (isPro ? downloadSvg('back') : onRequestUnlock())}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-line bg-subtle/50 px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink hover:bg-surface"
+              >
+                <span>Back SVG</span>
+                {!isPro && <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand">🔒</span>}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => (isPro ? window.print() : onRequestUnlock())}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-line bg-surface px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-ink"
+              >
+                <span>Print / Save PDF</span>
+                {!isPro && <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand">🔒</span>}
               </button>
               <button
                 type="button"
