@@ -2,13 +2,17 @@
   "name": "quadra-studio",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-05",
+  "keep_vars": true,
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/u/*"]
-  }
-  // Paste your 32-character KV Namespace ID from Cloudflare Dashboard
-  // (Storage & Databases -> KV) or `npx wrangler kv namespace list`:
-  // ,"kv_namespaces": [{ "binding": "BIO_KV", "id": "dad5ada331d9408587837a0360b6c568" }]
+    "run_worker_first": ["/api/*", "/u/*", "/c/*"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "BIO_KV",
+      "id": "dad5ada331d9408587837a0360b6c568"
+    }
+  ]
 }

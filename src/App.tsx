@@ -9,8 +9,9 @@ import LinkBioStudio from './components/LinkBioStudio'
 import LinkBioPageView from './components/LinkBioPageView'
 import UnlockModal from './components/UnlockModal'
 import AdminCodesModal from './components/AdminCodesModal'
-import { DEFAULT_ACCESS_SESSION, hasProFeatures } from './lib/access'
-import type { AccessSession } from './lib/access'
+import MyWorksDashboard from './components/MyWorksDashboard'
+import { DEFAULT_ACCESS_SESSION } from './lib/access'
+import type { AccessSession, WorkType } from './lib/access'
 import { DEFAULT_DATA, buildPayload, byteLength, capacityFor, fitsInQr } from './lib/payload'
 import type { DataByType, QrType } from './lib/payload'
 import { DEFAULT_STYLE, toSafetyInput } from './lib/style'
@@ -49,9 +50,9 @@ import {
 } from './lib/linkBio'
 import type { LinkBioData, PublishedBioRecord } from './lib/linkBio'
 
-type WorkspaceMode = 'qr' | 'card' | 'bio'
+type WorkspaceMode = 'qr' | 'card' | 'bio' | 'works'
 
-const WORKSPACES: { id: WorkspaceMode; label: string }[] = [
+const BASE_WORKSPACES: { id: WorkspaceMode; label: string }[] = [
   { id: 'qr', label: 'QR Studio' },
   { id: 'card', label: 'Business Card' },
   { id: 'bio', label: 'Link in Bio' },
@@ -73,6 +74,9 @@ export default function App() {
   const [unlockModalOpen, setUnlockModalOpen] = useState(false)
   const [adminModalOpen, setAdminModalOpen] = useState(false)
   const [inviteCodePrefill, setInviteCodePrefill] = useState('')
+  const [editingBioSlug, setEditingBioSlug] = useState<string | null>(null)
+  const [editingCardSlug, setEditingCardSlug] = useState<string | null>(null)
+  const [hostedCardUrl, setHostedCardUrl] = useState('')
 
   useEffect(() => {
     fetch('/api/auth/me')
@@ -101,6 +105,33 @@ export default function App() {
       ...DEFAULT_ACCESS_SESSION,
       authEnabled: prev.authEnabled,
     }))
+    setEditingBioSlug(null)
+    setEditingCardSlug(null)
+    setWorkspace((prev) => (prev === 'works' ? 'qr' : prev))
+  }, [])
+
+  const handleEditWork = useCallback(async (workType: WorkType, slug: string) => {
+    const res = await fetch(`/api/works/${workType}/${slug}`)
+    if (!res.ok) return
+    const loaded = (await res.json()) as {
+      type: WorkType
+      slug: string
+      url: string
+      bio?: LinkBioData
+      card?: BusinessCardData
+    }
+    if (loaded.type === 'bio' && loaded.bio) {
+      setBio(loaded.bio)
+      setEditingBioSlug(loaded.slug)
+      setPublishedBio({ slug: loaded.slug, url: loaded.url, editToken: '' })
+      setWorkspace('bio')
+    } else if (loaded.type === 'card' && loaded.card) {
+      setCard(loaded.card)
+      setEditingCardSlug(loaded.slug)
+      setHostedCardUrl(loaded.url)
+      setWorkspace('card')
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' })
   }, [])
 
   // QR Studio state
@@ -361,7 +392,10 @@ export default function App() {
             aria-label="Quadra workspace tools"
             className="order-3 flex w-full gap-1 rounded-xl bg-subtle p-1 ring-1 ring-line/60 md:order-2 md:w-auto"
           >
-            {WORKSPACES.map((w) => {
+            {(session.authenticated
+              ? [...BASE_WORKSPACES, { id: 'works' as WorkspaceMode, label: 'My Works' }]
+              : BASE_WORKSPACES
+            ).map((w) => {
               const active = w.id === workspace
               return (
                 <button
@@ -408,11 +442,17 @@ export default function App() {
               </>
             ) : session.authenticated ? (
               <>
-                <span className="hidden rounded-lg bg-ok-bg px-2.5 py-1 text-xs font-semibold text-ok sm:inline-block">
-                  {session.tier === 'agency'
-                    ? `Agency (${session.ownedSlugs.length}/${session.maxPages})`
-                    : 'Pro Pass'}
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setWorkspace('works')}
+                  className={`hidden rounded-lg px-2.5 py-1 text-xs font-semibold sm:inline-block ${
+                    session.isExpired ? 'bg-warn-bg text-warn' : 'bg-ok-bg text-ok'
+                  }`}
+                >
+                  {session.isExpired
+                    ? 'Expired (Read-Only)'
+                    : `${session.tier === 'agency' ? 'Agency' : 'Pro'} (${session.usedWorks}/${session.quota})`}
+                </button>
                 <button
                   type="button"
                   onClick={handleLogout}
@@ -576,7 +616,18 @@ export default function App() {
           <BusinessCardStudio
             card={card}
             linkBioShareUrl={linkBioShareUrl}
-            isPro={hasProFeatures(session.tier)}
+            session={session}
+            editingSlug={editingCardSlug}
+            hostedUrl={hostedCardUrl}
+            onSessionChange={setSession}
+            onPublishedCard={(slug, url) => {
+              setEditingCardSlug(slug)
+              setHostedCardUrl(url)
+            }}
+            onCancelEdit={() => {
+              setEditingCardSlug(null)
+              setHostedCardUrl('')
+            }}
             onRequestUnlock={() => setUnlockModalOpen(true)}
             onChange={setCard}
             onOpenInQrStudio={openPayloadInQrStudio}
@@ -591,14 +642,39 @@ export default function App() {
             bio={bio}
             shareUrl={linkBioShareUrl}
             published={publishedBio}
+            editingSlug={editingBioSlug}
             session={session}
             onSessionChange={setSession}
+            onCancelEdit={() => setEditingBioSlug(null)}
             onRequestUnlock={() => setUnlockModalOpen(true)}
-            onPublishedChange={handlePublishedChange}
+            onPublishedChange={(next) => {
+              handlePublishedChange(next)
+              if (next) setEditingBioSlug(next.slug)
+            }}
             onChange={setBio}
             onPreviewFullScreen={() => setLiveBioPreview(true)}
             onOpenInQrStudio={openPayloadInQrStudio}
             onCreateBusinessCardFromBio={createBusinessCardFromBio}
+          />
+        </main>
+      )}
+
+      {workspace === 'works' && (
+        <main>
+          <MyWorksDashboard
+            session={session}
+            onSessionChange={setSession}
+            onEditWork={handleEditWork}
+            onRequestRenew={() => setUnlockModalOpen(true)}
+            onGoToBuilder={(t) => {
+              if (t === 'bio') {
+                setEditingBioSlug(null)
+                setWorkspace('bio')
+              } else {
+                setEditingCardSlug(null)
+                setWorkspace('card')
+              }
+            }}
           />
         </main>
       )}

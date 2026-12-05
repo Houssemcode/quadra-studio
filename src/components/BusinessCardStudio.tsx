@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { CheckField, ColorField, SelectField, TextField } from './fields'
 import {
   CARD_TEMPLATES,
@@ -9,6 +9,8 @@ import {
   cardDimensions,
 } from '../lib/businessCard'
 import type { BusinessCardData, CardQrMode, CardTemplateMeta } from '../lib/businessCard'
+import { canWriteWithSession } from '../lib/access'
+import type { AccessSession } from '../lib/access'
 import { useQrSvgMarkup, svgStringToPngBlob } from '../hooks/useQrSvgMarkup'
 import { triggerBlobDownload } from '../hooks/useQrCode'
 import { createZipArchive } from '../lib/zip'
@@ -16,7 +18,12 @@ import { createZipArchive } from '../lib/zip'
 interface Props {
   card: BusinessCardData
   linkBioShareUrl: string
-  isPro: boolean
+  session: AccessSession
+  editingSlug: string | null
+  hostedUrl: string
+  onSessionChange: (next: AccessSession) => void
+  onPublishedCard: (slug: string, url: string) => void
+  onCancelEdit: () => void
   onRequestUnlock: () => void
   onChange: (next: BusinessCardData) => void
   onOpenInQrStudio: (payloadUrlOrText: string, label: string) => void
@@ -32,16 +39,39 @@ function toSvgDataUrl(svg: string): string {
 export default function BusinessCardStudio({
   card,
   linkBioShareUrl,
-  isPro,
+  session,
+  editingSlug,
+  hostedUrl,
+  onSessionChange,
+  onPublishedCard,
+  onCancelEdit,
   onRequestUnlock,
   onChange,
   onOpenInQrStudio,
   onGoToLinkBio,
 }: Props) {
+  const isPro = canWriteWithSession(session)
   const [sideView, setSideView] = useState<'front' | 'back' | 'both'>('both')
   const [busy, setBusy] = useState<string | null>(null)
+  const [publishing, setPublishing] = useState(false)
+  const [slugInput, setSlugInput] = useState(() => editingSlug ?? '')
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const logoInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (editingSlug) {
+      setSlugInput(editingSlug)
+    } else if (!slugInput) {
+      const suggested = (card.fullName || card.company || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 40)
+      if (suggested.length >= 3) setSlugInput(suggested)
+    }
+  }, [editingSlug, card.fullName, card.company])
 
   const patch = (partial: Partial<BusinessCardData>) => onChange({ ...card, ...partial })
 
@@ -55,7 +85,10 @@ export default function BusinessCardStudio({
     })
   }
 
-  const qrPayload = useMemo(() => buildCardQrPayload(card, linkBioShareUrl), [card, linkBioShareUrl])
+  const qrPayload = useMemo(
+    () => buildCardQrPayload(card, linkBioShareUrl, hostedUrl),
+    [card, linkBioShareUrl, hostedUrl],
+  )
   const needsQr = card.showQrOnFront || card.showQrOnBack
   const qrColor = card.template === 'midnight' ? '#111426' : card.accentColor
   const qrSvgMarkup = useQrSvgMarkup(qrPayload.value, qrColor, needsQr && !qrPayload.problem && Boolean(qrPayload.value))
@@ -416,6 +449,7 @@ export default function BusinessCardStudio({
               onChange={(qrMode) => patch({ qrMode })}
               options={[
                 { value: 'vcard', label: 'Save Contact directly to phone (vCard)' },
+                { value: 'hosted', label: 'Open my hosted Digital Card (/c/slug)' },
                 { value: 'linkbio', label: 'Open my Quadra Link-in-Bio page' },
                 { value: 'url', label: 'Open website / custom URL' },
               ]}
@@ -555,7 +589,107 @@ export default function BusinessCardStudio({
             <span className="flex-1 bg-ink" />
           </div>
 
-          <div className="no-print mt-4 space-y-2.5 border-t border-line/70 pt-4">
+          <div className="no-print mt-4 space-y-3 border-t border-line/70 pt-4">
+            {/* Digital Business Card Hosting (/c/<slug>) */}
+            <div className="rounded-xl border border-line bg-subtle/45 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-ink">
+                  {editingSlug ? `Editing /c/${editingSlug}` : 'Host Digital Card (/c/your-name)'}
+                </p>
+                {editingSlug && (
+                  <button
+                    type="button"
+                    onClick={onCancelEdit}
+                    className="text-[11px] font-semibold text-muted underline hover:text-ink"
+                  >
+                    New draft
+                  </button>
+                )}
+              </div>
+
+              {!editingSlug && (
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-lg border border-line bg-surface px-2 py-1.5 font-mono text-[11px] text-muted">
+                    /c/
+                  </span>
+                  <input
+                    type="text"
+                    value={slugInput}
+                    placeholder="your-name"
+                    aria-label="Business card slug"
+                    onChange={(e) => setSlugInput(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
+                    className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={publishing || (!editingSlug && slugInput.length < 3)}
+                  onClick={async () => {
+                    if (!isPro) {
+                      onRequestUnlock()
+                      return
+                    }
+                    setPublishing(true)
+                    setStatus(null)
+                    try {
+                      const endpoint = editingSlug ? `/api/works/card/${editingSlug}` : '/api/publish/card'
+                      const method = editingSlug ? 'PUT' : 'POST'
+                      const res = await fetch(endpoint, {
+                        method,
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(editingSlug ? { card } : { slug: slugInput, card }),
+                      })
+                      const data = (await res.json()) as {
+                        slug?: string
+                        url?: string
+                        usedWorks?: number
+                        ownedWorks?: AccessSession['ownedWorks']
+                        error?: string
+                      }
+                      if (!res.ok || !data.slug || !data.url) {
+                        setStatus({ ok: false, text: data.error ?? 'Could not publish business card.' })
+                        return
+                      }
+                      onPublishedCard(data.slug, data.url)
+                      if (typeof data.usedWorks === 'number' && Array.isArray(data.ownedWorks)) {
+                        onSessionChange({ ...session, usedWorks: data.usedWorks, ownedWorks: data.ownedWorks })
+                      }
+                      setStatus({
+                        ok: true,
+                        text: editingSlug ? `Updated /c/${data.slug}` : `Published live at /c/${data.slug}`,
+                      })
+                    } catch {
+                      setStatus({ ok: false, text: 'Network error while publishing card.' })
+                    } finally {
+                      setPublishing(false)
+                    }
+                  }}
+                  className="flex-1 rounded-lg bg-brand px-3 py-2 text-xs font-semibold text-white hover:bg-brand-deep disabled:cursor-not-allowed disabled:bg-line disabled:text-muted"
+                >
+                  {publishing
+                    ? 'Saving…'
+                    : !isPro
+                      ? 'Publish to /c/slug (Pass Required)'
+                      : editingSlug
+                        ? 'Save Changes to /c/' + editingSlug
+                        : 'Publish Digital Card'}
+                </button>
+                {hostedUrl && (
+                  <a
+                    href={hostedUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded-lg border border-line bg-surface px-2.5 py-2 text-xs font-semibold text-ink hover:border-ink"
+                  >
+                    Open ↗
+                  </a>
+                )}
+              </div>
+            </div>
+
             {!isPro ? (
               <div className="rounded-xl border border-brand/30 bg-brand-soft/60 p-3.5 text-center space-y-2">
                 <p className="text-xs font-bold text-ink">

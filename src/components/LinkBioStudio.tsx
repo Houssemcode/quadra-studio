@@ -21,7 +21,7 @@ import type {
   PublishedBioRecord,
 } from '../lib/linkBio'
 import { fitsInQr, byteLength, capacityFor } from '../lib/payload'
-import { FREE_MAX_BIO_LINKS, hasAgencyFeatures, hasProFeatures } from '../lib/access'
+import { FREE_MAX_BIO_LINKS, canWriteWithSession, hasProFeatures } from '../lib/access'
 import type { AccessSession } from '../lib/access'
 import { useQrSvgMarkup, svgStringToPngBlob } from '../hooks/useQrSvgMarkup'
 import { triggerBlobDownload } from '../hooks/useQrCode'
@@ -30,8 +30,10 @@ interface Props {
   bio: LinkBioData
   shareUrl: string
   published: PublishedBioRecord | null
+  editingSlug: string | null
   session: AccessSession
   onSessionChange: (next: AccessSession) => void
+  onCancelEdit: () => void
   onRequestUnlock: () => void
   onPublishedChange: (next: PublishedBioRecord | null) => void
   onChange: (next: LinkBioData) => void
@@ -74,8 +76,10 @@ export default function LinkBioStudio({
   bio,
   shareUrl,
   published,
+  editingSlug,
   session,
   onSessionChange,
+  onCancelEdit,
   onRequestUnlock,
   onPublishedChange,
   onChange,
@@ -83,14 +87,15 @@ export default function LinkBioStudio({
   onOpenInQrStudio,
   onCreateBusinessCardFromBio,
 }: Props) {
-  const isPro = hasProFeatures(session.tier)
-  const isAgency = hasAgencyFeatures(session.tier)
+  const isPro = hasProFeatures(session)
+  const canWrite = canWriteWithSession(session)
+  const ownedBioSlugs = session.ownedWorks.filter((w) => w.type === 'bio').map((w) => w.slug)
   const enabledLinksCount = bio.links.filter((l) => l.enabled).length
   const freeLinkCapReached = !isPro && enabledLinksCount >= FREE_MAX_BIO_LINKS
   const [rightTab, setRightTab] = useState<'phone' | 'share'>('phone')
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null)
   const [kvConfigured, setKvConfigured] = useState<boolean | null>(null)
-  const [slugInput, setSlugInput] = useState<string>(() => published?.slug ?? suggestBioSlug(bio))
+  const [slugInput, setSlugInput] = useState<string>(() => editingSlug ?? published?.slug ?? suggestBioSlug(bio))
   const [publishing, setPublishing] = useState(false)
   const avatarInputRef = useRef<HTMLInputElement>(null)
 
@@ -110,13 +115,15 @@ export default function LinkBioStudio({
   }, [])
 
   useEffect(() => {
-    if (published?.slug) {
+    if (editingSlug) {
+      setSlugInput(editingSlug)
+    } else if (published?.slug) {
       setSlugInput(published.slug)
     } else if (!slugInput) {
       const suggested = suggestBioSlug(bio)
       if (suggested) setSlugInput(suggested)
     }
-  }, [published?.slug, bio.handle, bio.displayName])
+  }, [editingSlug, published?.slug, bio.handle, bio.displayName])
 
   const patch = (partial: Partial<LinkBioData>) => onChange({ ...bio, ...partial })
 
@@ -745,28 +752,39 @@ export default function LinkBioStudio({
               {/* Hosted /u/<slug> publishing on Cloudflare Workers KV */}
               <div className="rounded-xl border border-line bg-subtle/50 p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-ink">Host on Quadra (/u/your-name)</p>
-                  {published && (
+                  <p className="text-xs font-semibold text-ink">
+                    {editingSlug ? `Editing /u/${editingSlug}` : 'Host on Quadra (/u/your-name)'}
+                  </p>
+                  {editingSlug ? (
+                    <button
+                      type="button"
+                      onClick={onCancelEdit}
+                      className="text-[11px] font-semibold text-muted underline hover:text-ink"
+                    >
+                      New draft
+                    </button>
+                  ) : published ? (
                     <span className="rounded-full bg-ok-bg px-2 py-0.5 text-[10px] font-semibold text-ok">
                       Live
                     </span>
-                  )}
+                  ) : null}
                 </div>
 
                 {kvConfigured ? (
                   <>
-                    {isAgency && session.ownedSlugs.length > 0 && (
+                    {ownedBioSlugs.length > 0 && (
                       <div className="rounded-lg border border-line bg-surface p-2">
                         <p className="mb-1.5 text-[11px] font-semibold text-muted">
-                          Client pages ({session.ownedSlugs.length} / {session.maxPages})
+                          Your hosted bios ({session.usedWorks} / {session.quota} total works)
                         </p>
                         <div className="flex flex-wrap gap-1.5">
-                          {session.ownedSlugs.map((s) => (
+                          {ownedBioSlugs.map((s) => (
                             <button
                               key={s}
                               type="button"
+                              disabled={!canWrite}
                               onClick={async () => {
-                                const res = await fetch(`/api/bio/load/${s}`)
+                                const res = await fetch(`/api/works/bio/${s}`)
                                 if (res.ok) {
                                   const loaded = (await res.json()) as {
                                     slug: string
@@ -778,12 +796,12 @@ export default function LinkBioStudio({
                                   onPublishedChange({
                                     slug: loaded.slug,
                                     url: loaded.url,
-                                    editToken: published?.editToken ?? '',
+                                    editToken: '',
                                   })
                                   setStatus({ ok: true, text: `Loaded /u/${loaded.slug} into editor.` })
                                 }
                               }}
-                              className={`rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                              className={`rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition-colors disabled:opacity-50 ${
                                 slugInput === s
                                   ? 'bg-brand text-white'
                                   : 'bg-subtle text-ink hover:bg-brand-soft hover:text-brand'
@@ -795,54 +813,65 @@ export default function LinkBioStudio({
                         </div>
                       </div>
                     )}
-                    <div className="flex items-center gap-1.5">
-                      <span className="rounded-lg border border-line bg-surface px-2 py-1.5 font-mono text-[11px] text-muted">
-                        /u/
-                      </span>
-                      <input
-                        type="text"
-                        value={slugInput}
-                        placeholder="your-handle"
-                        aria-label="Custom page handle"
-                        onChange={(e) =>
-                          setSlugInput(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
-                        }
-                        className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-                      />
-                    </div>
+                    {!editingSlug && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded-lg border border-line bg-surface px-2 py-1.5 font-mono text-[11px] text-muted">
+                          /u/
+                        </span>
+                        <input
+                          type="text"
+                          value={slugInput}
+                          placeholder="your-handle"
+                          aria-label="Custom page handle"
+                          onChange={(e) =>
+                            setSlugInput(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
+                          }
+                          className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                        />
+                      </div>
+                    )}
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        disabled={!hasContent || publishing || slugInput.length < 3}
+                        disabled={!hasContent || publishing || (!editingSlug && slugInput.length < 3)}
                         onClick={async () => {
+                          if (!canWrite) {
+                            onRequestUnlock()
+                            return
+                          }
                           setPublishing(true)
                           setStatus(null)
                           try {
-                            const res = await fetch('/api/bio', {
-                              method: 'POST',
+                            const endpoint = editingSlug ? `/api/works/bio/${editingSlug}` : '/api/publish/bio'
+                            const method = editingSlug ? 'PUT' : 'POST'
+                            const res = await fetch(endpoint, {
+                              method,
                               headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({
-                                slug: slugInput,
-                                editToken: published?.slug === slugInput ? published.editToken : undefined,
-                                bio,
-                              }),
+                              body: JSON.stringify(editingSlug ? { bio } : { slug: slugInput, bio }),
                             })
                             const data = (await res.json()) as {
                               slug?: string
                               url?: string
-                              editToken?: string
-                              ownedSlugs?: string[]
+                              usedWorks?: number
+                              ownedWorks?: AccessSession['ownedWorks']
                               error?: string
                             }
-                            if (!res.ok || !data.slug || !data.url || !data.editToken) {
+                            if (!res.ok || !data.slug || !data.url) {
                               setStatus({ ok: false, text: data.error ?? 'Could not publish page.' })
                               return
                             }
-                            onPublishedChange({ slug: data.slug, url: data.url, editToken: data.editToken })
-                            if (Array.isArray(data.ownedSlugs)) {
-                              onSessionChange({ ...session, ownedSlugs: data.ownedSlugs })
+                            onPublishedChange({ slug: data.slug, url: data.url, editToken: '' })
+                            if (typeof data.usedWorks === 'number' && Array.isArray(data.ownedWorks)) {
+                              onSessionChange({
+                                ...session,
+                                usedWorks: data.usedWorks,
+                                ownedWorks: data.ownedWorks,
+                              })
                             }
-                            setStatus({ ok: true, text: `Published live at /u/${data.slug}` })
+                            setStatus({
+                              ok: true,
+                              text: editingSlug ? `Updated /u/${data.slug}` : `Published live at /u/${data.slug}`,
+                            })
                           } catch {
                             setStatus({ ok: false, text: 'Network error while publishing.' })
                           } finally {
@@ -852,10 +881,12 @@ export default function LinkBioStudio({
                         className="flex-1 rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-deep disabled:cursor-not-allowed disabled:bg-line disabled:text-muted"
                       >
                         {publishing
-                          ? 'Publishing…'
-                          : published?.slug === slugInput
-                            ? 'Update hosted page'
-                            : 'Publish page'}
+                          ? 'Saving…'
+                          : !canWrite
+                            ? 'Publish to /u/slug (Pass Required)'
+                            : editingSlug
+                              ? `Save Changes to /u/${editingSlug}`
+                              : 'Publish page'}
                       </button>
                       {published && (
                         <>
@@ -869,19 +900,25 @@ export default function LinkBioStudio({
                           </a>
                           <button
                             type="button"
-                            disabled={publishing}
+                            disabled={publishing || !canWrite}
                             onClick={async () => {
                               setPublishing(true)
                               try {
-                                const res = await fetch(`/api/bio/${published.slug}`, {
+                                const res = await fetch(`/api/works/bio/${published.slug}`, {
                                   method: 'DELETE',
-                                  headers: { 'x-edit-token': published.editToken },
                                 })
                                 if (res.ok) {
-                                  const delData = (await res.json().catch(() => ({}))) as { ownedSlugs?: string[] }
+                                  const delData = (await res.json().catch(() => ({}))) as {
+                                    usedWorks?: number
+                                    ownedWorks?: AccessSession['ownedWorks']
+                                  }
                                   onPublishedChange(null)
-                                  if (Array.isArray(delData.ownedSlugs)) {
-                                    onSessionChange({ ...session, ownedSlugs: delData.ownedSlugs })
+                                  if (typeof delData.usedWorks === 'number' && Array.isArray(delData.ownedWorks)) {
+                                    onSessionChange({
+                                      ...session,
+                                      usedWorks: delData.usedWorks,
+                                      ownedWorks: delData.ownedWorks,
+                                    })
                                   }
                                   setStatus({ ok: true, text: 'Unpublished hosted page.' })
                                 } else {

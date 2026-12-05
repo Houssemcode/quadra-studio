@@ -1,30 +1,47 @@
 /**
- * Pure access tier, pass code, and entitlement helpers for Quadra's hybrid freemium model:
- * - Free: QR Studio + Link-in-Bio (up to 3 active links, "Powered by Quadra" badge)
- * - Pro Pass: Unlimited links, hide branding, full Business Card exports
- * - Agency Pass: Everything in Pro + manage up to N hosted /u/<slug> client pages
- * - Admin: Full access + Pass Code Manager
+ * Pure access tier, pass code, quota, and entitlement helpers for Quadra's
+ * "Design Free, Publish with Pass" architecture.
  */
 
 export type AccessTier = 'free' | 'pro' | 'agency' | 'admin'
 export type PassTier = 'pro' | 'agency'
+export type WorkType = 'bio' | 'card'
+
+export interface WorkRef {
+  type: WorkType
+  slug: string
+}
+
+export interface PublishedWorkItem {
+  type: WorkType
+  slug: string
+  title: string
+  url: string
+  updatedAt: number
+  ownerCodeId: string
+  ownerLabel?: string
+}
 
 export interface AccessSession {
   authEnabled: boolean
   authenticated: boolean
   tier: AccessTier
   label?: string
-  maxPages: number
-  ownedSlugs: string[]
+  codeId?: string
+  quota: number
+  usedWorks: number
+  ownedWorks: WorkRef[]
   expiresAt: number | null
+  isExpired: boolean
 }
 
 export interface AccessCodeRecord {
+  codeId: string
   code: string
   label: string
   tier: PassTier
-  maxPages: number
-  ownedSlugs: string[]
+  quota: number
+  ownedWorks: WorkRef[]
   active: boolean
   createdAt: number
   expiresAt: number | null
@@ -38,9 +55,11 @@ export const DEFAULT_ACCESS_SESSION: AccessSession = {
   authEnabled: false,
   authenticated: false,
   tier: 'free',
-  maxPages: 1,
-  ownedSlugs: [],
+  quota: 0,
+  usedWorks: 0,
+  ownedWorks: [],
   expiresAt: null,
+  isExpired: false,
 }
 
 export function normalizeAccessCode(raw: string): string {
@@ -56,24 +75,19 @@ export function isPassUsable(record: Pick<AccessCodeRecord, 'active' | 'expiresA
   return record.active && !isCodeExpired(record, now)
 }
 
-export function hasProFeatures(tier: AccessTier): boolean {
-  return tier === 'pro' || tier === 'agency' || tier === 'admin'
+export function canWriteWithSession(session: AccessSession): boolean {
+  if (session.tier === 'admin') return true
+  return session.authenticated && (session.tier === 'pro' || session.tier === 'agency') && !session.isExpired
 }
 
-export function hasAgencyFeatures(tier: AccessTier): boolean {
-  return tier === 'agency' || tier === 'admin'
+export function hasProFeatures(session: AccessSession): boolean {
+  return canWriteWithSession(session)
 }
 
-export function canClaimAgencySlug(
-  tier: AccessTier,
-  ownedSlugs: string[],
-  maxPages: number,
-  targetSlug: string,
-): boolean {
-  if (tier === 'admin') return true
-  if (tier !== 'agency') return false
-  if (ownedSlugs.includes(targetSlug)) return true
-  return ownedSlugs.length < maxPages
+export function canPublishNewWork(session: AccessSession): boolean {
+  if (session.tier === 'admin') return true
+  if (!canWriteWithSession(session)) return false
+  return session.usedWorks < session.quota
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'

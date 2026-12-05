@@ -1,15 +1,16 @@
 import { buildBioStandaloneHtml, hasBioContent, sanitizeSafeUrl } from '../src/lib/linkBio'
 import type { LinkBioData } from '../src/lib/linkBio'
+import { DEFAULT_BUSINESS_CARD } from '../src/lib/businessCard'
+import type { BusinessCardData } from '../src/lib/businessCard'
+import { buildCardStandaloneHtml, buildCardVcardString } from '../src/lib/businessCardHtml'
 import {
-  FREE_MAX_BIO_LINKS,
-  canClaimAgencySlug,
+  canPublishNewWork,
+  canWriteWithSession,
   formatPassCodeFromBytes,
-  hasProFeatures,
   isCodeExpired,
-  isPassUsable,
   normalizeAccessCode,
 } from '../src/lib/access'
-import type { AccessCodeRecord, AccessSession, PassTier } from '../src/lib/access'
+import type { AccessCodeRecord, AccessSession, PassTier, PublishedWorkItem, WorkRef, WorkType } from '../src/lib/access'
 
 interface KvListResult {
   keys: { name: string }[]
@@ -35,12 +36,25 @@ export interface Env {
   SESSION_SECRET?: string
 }
 
-interface StoredBioRecord {
+interface StoredBioWork {
+  type: 'bio'
+  slug: string
   bio: LinkBioData
-  editTokenHash: string
-  ownerCode?: string
+  ownerCodeId: string
+  ownerLabel?: string
   updatedAt: number
 }
+
+interface StoredCardWork {
+  type: 'card'
+  slug: string
+  card: BusinessCardData
+  ownerCodeId: string
+  ownerLabel?: string
+  updatedAt: number
+}
+
+type StoredWork = StoredBioWork | StoredCardWork
 
 interface CookiePayload {
   role: 'admin' | 'user'
@@ -50,7 +64,20 @@ interface CookiePayload {
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/
 const MAX_PAYLOAD_BYTES = 512 * 1024
-const RESERVED_SLUGS = new Set(['api', 'admin', 'app', 'assets', 'bio', 'card', 'qr', 'static', 'sw'])
+const RESERVED_SLUGS = new Set([
+  'api',
+  'admin',
+  'u',
+  'c',
+  'login',
+  'dashboard',
+  'assets',
+  'sw',
+  'bio',
+  'card',
+  'qr',
+  'static',
+])
 const SESSION_COOKIE = 'quadra_session'
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
@@ -94,14 +121,6 @@ function constantTimeEqual(a: string, b: string): boolean {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
   }
   return diff === 0
-}
-
-function generateToken(): string {
-  const bytes = new Uint8Array(24)
-  crypto.getRandomValues(bytes)
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
 }
 
 function getSigningSecret(env: Env): string {
@@ -177,6 +196,21 @@ function buildCookieHeader(value: string, maxAgeSeconds: number, isHttps: boolea
   return parts.join('; ')
 }
 
+function normalizeCodeRecord(raw: AccessCodeRecord & { maxPages?: number; ownedSlugs?: string[] }): AccessCodeRecord {
+  const ownedWorks: WorkRef[] = Array.isArray(raw.ownedWorks)
+    ? raw.ownedWorks
+    : Array.isArray(raw.ownedSlugs)
+      ? raw.ownedSlugs.map((slug) => ({ type: 'bio', slug }))
+      : []
+  const quota = typeof raw.quota === 'number' ? raw.quota : typeof raw.maxPages === 'number' ? raw.maxPages : 2
+  return {
+    ...raw,
+    codeId: raw.codeId || raw.code,
+    quota,
+    ownedWorks,
+  }
+}
+
 async function resolveSession(
   request: Request,
   env: Env,
@@ -186,9 +220,11 @@ async function resolveSession(
     authEnabled,
     authenticated: false,
     tier: 'free',
-    maxPages: 1,
-    ownedSlugs: [],
+    quota: 0,
+    usedWorks: 0,
+    ownedWorks: [],
     expiresAt: null,
+    isExpired: false,
   }
 
   const secret = getSigningSecret(env)
@@ -208,9 +244,12 @@ async function resolveSession(
         authenticated: true,
         tier: 'admin',
         label: 'Admin',
-        maxPages: 999,
-        ownedSlugs: [],
+        codeId: 'admin',
+        quota: 999,
+        usedWorks: 0,
+        ownedWorks: [],
         expiresAt: null,
+        isExpired: false,
       },
       codeRecord: null,
     }
@@ -219,17 +258,24 @@ async function resolveSession(
   if (payload.role === 'user' && payload.code && env.BIO_KV) {
     const raw = await env.BIO_KV.get(`access:code:${payload.code}`)
     if (!raw) return { session: freeSession, codeRecord: null }
-    const record = JSON.parse(raw) as AccessCodeRecord
-    if (!isPassUsable(record)) return { session: freeSession, codeRecord: null }
+    const record = normalizeCodeRecord(JSON.parse(raw) as AccessCodeRecord)
+    if (!record.active) {
+      // Revoked pass immediately loses access
+      return { session: freeSession, codeRecord: null }
+    }
+    const expired = isCodeExpired(record)
     return {
       session: {
         authEnabled,
         authenticated: true,
         tier: record.tier,
         label: record.label,
-        maxPages: record.maxPages,
-        ownedSlugs: record.ownedSlugs ?? [],
+        codeId: record.codeId,
+        quota: record.quota,
+        usedWorks: record.ownedWorks.length,
+        ownedWorks: record.ownedWorks,
         expiresAt: record.expiresAt,
+        isExpired: expired,
       },
       codeRecord: record,
     }
@@ -252,12 +298,12 @@ export function isValidSlug(slug: string): boolean {
   return SLUG_RE.test(slug) && !RESERVED_SLUGS.has(slug)
 }
 
-function sanitizeBioInput(raw: unknown, allowPro: boolean): LinkBioData | null {
+function sanitizeBioInput(raw: unknown): LinkBioData | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Partial<LinkBioData>
   if (!Array.isArray(obj.links)) return null
 
-  const mappedLinks = obj.links.slice(0, 50).map((l, idx) => ({
+  const cleanLinks = obj.links.slice(0, 50).map((l, idx) => ({
     id: typeof l?.id === 'string' ? l.id.slice(0, 40) : `link-${idx + 1}`,
     title: typeof l?.title === 'string' ? l.title.slice(0, 120) : '',
     url: typeof l?.url === 'string' ? sanitizeSafeUrl(l.url) : '',
@@ -266,15 +312,6 @@ function sanitizeBioInput(raw: unknown, allowPro: boolean): LinkBioData | null {
     featured: Boolean(l?.featured),
     enabled: l?.enabled !== false,
   }))
-
-  let enabledSeen = 0
-  const cleanLinks = allowPro
-    ? mappedLinks
-    : mappedLinks.map((l) => {
-        if (!l.enabled) return l
-        enabledSeen += 1
-        return enabledSeen <= FREE_MAX_BIO_LINKS ? l : { ...l, enabled: false }
-      })
 
   const clean: LinkBioData = {
     displayName: typeof obj.displayName === 'string' ? obj.displayName.slice(0, 80) : '',
@@ -299,13 +336,46 @@ function sanitizeBioInput(raw: unknown, allowPro: boolean): LinkBioData | null {
     contactPhone: typeof obj.contactPhone === 'string' ? obj.contactPhone.slice(0, 40) : '',
     contactOrg: typeof obj.contactOrg === 'string' ? obj.contactOrg.slice(0, 100) : '',
     customHostedUrl: '',
-    hideBranding: allowPro ? Boolean(obj.hideBranding) : false,
+    hideBranding: Boolean(obj.hideBranding),
   }
 
   return hasBioContent(clean) ? clean : null
 }
 
-function notFoundHtml(slug: string): string {
+function sanitizeCardInput(raw: unknown): BusinessCardData | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Partial<BusinessCardData>
+  const clean: BusinessCardData = {
+    ...DEFAULT_BUSINESS_CARD,
+    fullName: typeof obj.fullName === 'string' ? obj.fullName.slice(0, 80) : '',
+    jobTitle: typeof obj.jobTitle === 'string' ? obj.jobTitle.slice(0, 80) : '',
+    company: typeof obj.company === 'string' ? obj.company.slice(0, 80) : '',
+    tagline: typeof obj.tagline === 'string' ? obj.tagline.slice(0, 140) : '',
+    email: typeof obj.email === 'string' ? obj.email.slice(0, 120) : '',
+    phone: typeof obj.phone === 'string' ? obj.phone.slice(0, 40) : '',
+    website: typeof obj.website === 'string' ? obj.website.slice(0, 160) : '',
+    location: typeof obj.location === 'string' ? obj.location.slice(0, 100) : '',
+    logo: typeof obj.logo === 'string' && obj.logo.startsWith('data:image/') ? obj.logo : null,
+    template: obj.template ?? 'minimal',
+    orientation: obj.orientation === 'vertical' ? 'vertical' : 'horizontal',
+    accentColor: typeof obj.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.accentColor) ? obj.accentColor : '#3b33f5',
+    accentColor2: typeof obj.accentColor2 === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.accentColor2) ? obj.accentColor2 : '#635bff',
+    bgColor: typeof obj.bgColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.bgColor) ? obj.bgColor : '#ffffff',
+    textColor: typeof obj.textColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.textColor) ? obj.textColor : '#111426',
+    roundedCorners: obj.roundedCorners !== false,
+    showQrOnFront: obj.showQrOnFront !== false,
+    showQrOnBack: obj.showQrOnBack !== false,
+    qrMode:
+      obj.qrMode === 'linkbio' || obj.qrMode === 'url' || obj.qrMode === 'hosted' ? obj.qrMode : 'vcard',
+    customQrUrl: typeof obj.customQrUrl === 'string' ? obj.customQrUrl.slice(0, 240) : '',
+    backHeadline: typeof obj.backHeadline === 'string' ? obj.backHeadline.slice(0, 80) : 'Scan to connect',
+    backSubtext: typeof obj.backSubtext === 'string' ? obj.backSubtext.slice(0, 100) : '',
+  }
+  if (!clean.fullName.trim() && !clean.company.trim()) return null
+  return clean
+}
+
+function notFoundHtml(prefix: 'u' | 'c', slug: string): string {
   const safeSlug = slug.replace(/[^a-z0-9-]/gi, '')
   return `<!doctype html>
 <html lang="en">
@@ -321,32 +391,94 @@ function notFoundHtml(slug: string): string {
 </head>
 <body>
   <div class="card">
-    <h1>/u/${safeSlug} is available</h1>
-    <p>No Link-in-Bio page is published at this address yet.</p>
-    <a href="/">Create yours in Quadra</a>
+    <h1>/${prefix}/${safeSlug} is available</h1>
+    <p>No page is published at this address yet.</p>
+    <a href="/">Design yours in Quadra</a>
   </div>
 </body>
 </html>`
 }
 
-async function listAllCodes(kv: KvNamespaceLike): Promise<AccessCodeRecord[]> {
-  const items: AccessCodeRecord[] = []
+async function listByPrefix<T>(kv: KvNamespaceLike, prefix: string): Promise<{ key: string; value: T }[]> {
+  const items: { key: string; value: T }[] = []
   let cursor: string | undefined
   do {
-    const res = await kv.list({ prefix: 'access:code:', cursor, limit: 100 })
+    const res = await kv.list({ prefix, cursor, limit: 100 })
     const values = await Promise.all(res.keys.map((k) => kv.get(k.name)))
-    for (const raw of values) {
+    for (let i = 0; i < res.keys.length; i++) {
+      const raw = values[i]
       if (!raw) continue
       try {
-        items.push(JSON.parse(raw) as AccessCodeRecord)
+        items.push({ key: res.keys[i].name, value: JSON.parse(raw) as T })
       } catch {
         // skip malformed
       }
     }
     cursor = res.list_complete ? undefined : res.cursor
   } while (cursor)
+  return items
+}
 
-  return items.sort((a, b) => b.createdAt - a.createdAt)
+function toPublishedWorkItem(key: string, raw: StoredWork | (StoredBioWork & { bio: LinkBioData }), origin: string): PublishedWorkItem | null {
+  if (key.startsWith('bio:')) {
+    const slug = key.slice(4)
+    const w = raw as StoredBioWork
+    const title = w.bio?.displayName?.trim() || w.bio?.handle?.trim() || `/u/${slug}`
+    return {
+      type: 'bio',
+      slug,
+      title,
+      url: `${origin}/u/${slug}`,
+      updatedAt: w.updatedAt || 0,
+      ownerCodeId: w.ownerCodeId || 'legacy',
+      ownerLabel: w.ownerLabel,
+    }
+  }
+  if (key.startsWith('card:')) {
+    const slug = key.slice(5)
+    const w = raw as StoredCardWork
+    const title = w.card?.fullName?.trim() || w.card?.company?.trim() || `/c/${slug}`
+    return {
+      type: 'card',
+      slug,
+      title,
+      url: `${origin}/c/${slug}`,
+      updatedAt: w.updatedAt || 0,
+      ownerCodeId: w.ownerCodeId || 'legacy',
+      ownerLabel: w.ownerLabel,
+    }
+  }
+  return null
+}
+
+async function listAllWorks(kv: KvNamespaceLike, origin: string): Promise<PublishedWorkItem[]> {
+  const [bios, cards] = await Promise.all([
+    listByPrefix<StoredBioWork>(kv, 'bio:'),
+    listByPrefix<StoredCardWork>(kv, 'card:'),
+  ])
+  const out: PublishedWorkItem[] = []
+  for (const b of bios) {
+    const item = toPublishedWorkItem(b.key, b.value, origin)
+    if (item) out.push(item)
+  }
+  for (const c of cards) {
+    const item = toPublishedWorkItem(c.key, c.value, origin)
+    if (item) out.push(item)
+  }
+  return out.sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+async function removeWorkFromOwnerCode(kv: KvNamespaceLike, ownerCodeId: string, type: WorkType, slug: string) {
+  if (!ownerCodeId || ownerCodeId === 'admin' || ownerCodeId === 'legacy') return
+  const allCodes = await listByPrefix<AccessCodeRecord>(kv, 'access:code:')
+  for (const item of allCodes) {
+    const rec = normalizeCodeRecord(item.value)
+    if (rec.codeId === ownerCodeId) {
+      rec.ownedWorks = rec.ownedWorks.filter((w) => !(w.type === type && w.slug === slug))
+      await kv.put(item.key, JSON.stringify(rec))
+      break
+    }
+  }
 }
 
 export default {
@@ -369,11 +501,7 @@ export default {
     }
 
     if (pathname === '/api/auth/logout' && request.method === 'POST') {
-      return json(
-        { ok: true },
-        200,
-        { 'Set-Cookie': buildCookieHeader('', 0, isHttps) },
-      )
+      return json({ ok: true }, 200, { 'Set-Cookie': buildCookieHeader('', 0, isHttps) })
     }
 
     if (pathname === '/api/auth/login' && request.method === 'POST') {
@@ -391,7 +519,7 @@ export default {
 
       const rawCode = String(body.code ?? '').trim()
       if (!rawCode) {
-        return json({ error: 'Enter your access code or admin key.' }, 400)
+        return json({ error: 'Enter your QDR-XXXX-XXXX pass code or Admin key.' }, 400)
       }
 
       if (env.ADMIN_KEY && constantTimeEqual(rawCode, env.ADMIN_KEY.trim())) {
@@ -402,9 +530,12 @@ export default {
             authenticated: true,
             tier: 'admin',
             label: 'Admin',
-            maxPages: 999,
-            ownedSlugs: [],
+            codeId: 'admin',
+            quota: 999,
+            usedWorks: 0,
+            ownedWorks: [],
             expiresAt: null,
+            isExpired: false,
           } satisfies AccessSession,
           200,
           { 'Set-Cookie': buildCookieHeader(cookie, Math.floor(SESSION_TTL_MS / 1000), isHttps) },
@@ -422,17 +553,12 @@ export default {
         return json({ error: 'Invalid access code. Check the code and try again.' }, 401)
       }
 
-      const record = JSON.parse(rawRecord) as AccessCodeRecord
+      const record = normalizeCodeRecord(JSON.parse(rawRecord) as AccessCodeRecord)
       if (!record.active) {
-        return json({ error: 'This pass code has been revoked.' }, 403)
-      }
-      if (isCodeExpired(record)) {
-        return json(
-          { error: 'This pass code has expired. Your published pages remain online, but editing is locked.' },
-          403,
-        )
+        return json({ error: 'This pass code has been revoked by the administrator.' }, 403)
       }
 
+      const expired = isCodeExpired(record)
       const updated: AccessCodeRecord = {
         ...record,
         useCount: (record.useCount ?? 0) + 1,
@@ -450,17 +576,266 @@ export default {
           authenticated: true,
           tier: updated.tier,
           label: updated.label,
-          maxPages: updated.maxPages,
-          ownedSlugs: updated.ownedSlugs ?? [],
+          codeId: updated.codeId,
+          quota: updated.quota,
+          usedWorks: updated.ownedWorks.length,
+          ownedWorks: updated.ownedWorks,
           expiresAt: updated.expiresAt,
+          isExpired: expired,
         } satisfies AccessSession,
         200,
         { 'Set-Cookie': buildCookieHeader(cookie, Math.floor(SESSION_TTL_MS / 1000), isHttps) },
       )
     }
 
-    // Admin Pass Code Management Routes
-    if (pathname.startsWith('/api/admin/codes')) {
+    // ---------- PUBLIC ROUTES (/u/<slug>, /c/<slug>, /c/<slug>/vcard) ----------
+
+    if (pathname.startsWith('/u/')) {
+      const slug = normalizeSlug(pathname.slice(3).replace(/\/+$/, ''))
+      if (!isValidSlug(slug)) {
+        return new Response(notFoundHtml('u', slug), {
+          status: 404,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      if (!env.BIO_KV) return json({ error: 'BIO_KV namespace not configured.' }, 503)
+      const raw = await env.BIO_KV.get(`bio:${slug}`)
+      if (!raw) {
+        return new Response(notFoundHtml('u', slug), {
+          status: 404,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      const record = JSON.parse(raw) as StoredBioWork
+      return new Response(buildBioStandaloneHtml(record.bio), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+        },
+      })
+    }
+
+    if (pathname.startsWith('/c/')) {
+      const rest = pathname.slice(3).replace(/\/+$/, '')
+      const isVcardDownload = rest.endsWith('/vcard')
+      const slug = normalizeSlug(isVcardDownload ? rest.slice(0, -'/vcard'.length) : rest)
+
+      if (!isValidSlug(slug)) {
+        return new Response(notFoundHtml('c', slug), {
+          status: 404,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      if (!env.BIO_KV) return json({ error: 'BIO_KV namespace not configured.' }, 503)
+      const raw = await env.BIO_KV.get(`card:${slug}`)
+      if (!raw) {
+        return new Response(notFoundHtml('c', slug), {
+          status: 404,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      }
+      const record = JSON.parse(raw) as StoredCardWork
+
+      if (isVcardDownload) {
+        const vcf = buildCardVcardString(record.card, `${url.origin}/c/${slug}`)
+        return new Response(vcf, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/vcard; charset=utf-8',
+            'Content-Disposition': `attachment; filename="${slug}.vcf"`,
+            'Cache-Control': 'public, max-age=60',
+          },
+        })
+      }
+
+      return new Response(buildCardStandaloneHtml(record.card, slug), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+        },
+      })
+    }
+
+    // ---------- PASS HOLDER "MY WORKS" & PUBLISHING APIS ----------
+
+    if (pathname === '/api/my-works' && request.method === 'GET') {
+      if (!env.BIO_KV) return json({ error: 'BIO_KV not configured.' }, 503)
+      const { session } = await resolveSession(request, env)
+      if (!session.authenticated || !session.codeId) {
+        return json({ error: 'Pass code required.' }, 401)
+      }
+      const all = await listAllWorks(env.BIO_KV, url.origin)
+      const works = session.tier === 'admin' ? all : all.filter((w) => w.ownerCodeId === session.codeId)
+      return json({ works, session })
+    }
+
+    if ((pathname === '/api/publish/bio' || pathname === '/api/publish/card') && request.method === 'POST') {
+      if (!env.BIO_KV) return json({ error: 'BIO_KV namespace is not configured yet.' }, 503)
+      const { session, codeRecord } = await resolveSession(request, env)
+
+      if (!session.authenticated) {
+        return json({ error: 'Enter a valid QDR-XXXX-XXXX pass code to publish.' }, 401)
+      }
+      if (session.isExpired) {
+        return json({ error: 'Your pass has expired. Renew your pass to publish or edit.' }, 403)
+      }
+      if (!canPublishNewWork(session)) {
+        return json({ error: `Quota reached (${session.usedWorks}/${session.quota} works). Delete an item or upgrade your pass.` }, 403)
+      }
+
+      const contentLength = Number(request.headers.get('content-length') ?? 0)
+      if (contentLength > MAX_PAYLOAD_BYTES) {
+        return json({ error: 'Payload too large (max 512 KB).' }, 413)
+      }
+
+      const workType: WorkType = pathname === '/api/publish/bio' ? 'bio' : 'card'
+      let body: { slug?: string; bio?: unknown; card?: unknown }
+      try {
+        body = (await request.json()) as { slug?: string; bio?: unknown; card?: unknown }
+      } catch {
+        return json({ error: 'Invalid JSON request body.' }, 400)
+      }
+
+      const slug = normalizeSlug(String(body.slug ?? ''))
+      if (!isValidSlug(slug)) {
+        return json({ error: 'Slug must be 3–40 lowercase letters, numbers, or hyphens (reserved names disallowed).' }, 400)
+      }
+
+      const key = `${workType}:${slug}`
+      const existing = await env.BIO_KV.get(key)
+      if (existing) {
+        return json({ error: `/${workType === 'bio' ? 'u' : 'c'}/${slug} is already taken. Choose a different slug.` }, 409)
+      }
+
+      const ownerCodeId = session.codeId || 'admin'
+      if (workType === 'bio') {
+        const cleanBio = sanitizeBioInput(body.bio)
+        if (!cleanBio) return json({ error: 'Add a display name or at least one valid link before publishing.' }, 400)
+        const record: StoredBioWork = {
+          type: 'bio',
+          slug,
+          bio: cleanBio,
+          ownerCodeId,
+          ownerLabel: session.label,
+          updatedAt: Date.now(),
+        }
+        await env.BIO_KV.put(key, JSON.stringify(record))
+      } else {
+        const cleanCard = sanitizeCardInput(body.card)
+        if (!cleanCard) return json({ error: 'Add a full name or company name before publishing.' }, 400)
+        const record: StoredCardWork = {
+          type: 'card',
+          slug,
+          card: cleanCard,
+          ownerCodeId,
+          ownerLabel: session.label,
+          updatedAt: Date.now(),
+        }
+        await env.BIO_KV.put(key, JSON.stringify(record))
+      }
+
+      let nextOwned = session.ownedWorks
+      if (codeRecord) {
+        nextOwned = [...codeRecord.ownedWorks, { type: workType, slug }]
+        await env.BIO_KV.put(
+          `access:code:${codeRecord.code}`,
+          JSON.stringify({ ...codeRecord, ownedWorks: nextOwned }),
+        )
+      }
+
+      const publicPath = workType === 'bio' ? `/u/${slug}` : `/c/${slug}`
+      return json({
+        type: workType,
+        slug,
+        url: `${url.origin}${publicPath}`,
+        usedWorks: nextOwned.length,
+        ownedWorks: nextOwned,
+      }, 201)
+    }
+
+    if (pathname.startsWith('/api/works/')) {
+      if (!env.BIO_KV) return json({ error: 'BIO_KV not configured.' }, 503)
+      const parts = pathname.slice('/api/works/'.length).split('/')
+      const workType = parts[0] as WorkType
+      const slug = normalizeSlug(parts[1] ?? '')
+
+      if ((workType !== 'bio' && workType !== 'card') || !isValidSlug(slug)) {
+        return json({ error: 'Invalid work identifier.' }, 400)
+      }
+
+      const { session, codeRecord } = await resolveSession(request, env)
+      if (!session.authenticated || !session.codeId) {
+        return json({ error: 'Pass code required.' }, 401)
+      }
+
+      const key = `${workType}:${slug}`
+      const raw = await env.BIO_KV.get(key)
+      if (!raw) return json({ error: 'Work not found.' }, 404)
+      const stored = JSON.parse(raw) as StoredWork
+
+      if (session.tier !== 'admin' && stored.ownerCodeId !== session.codeId) {
+        return json({ error: 'You do not own this published work.' }, 403)
+      }
+
+      if (request.method === 'GET') {
+        return json({
+          type: workType,
+          slug,
+          url: `${url.origin}/${workType === 'bio' ? 'u' : 'c'}/${slug}`,
+          bio: workType === 'bio' ? (stored as StoredBioWork).bio : undefined,
+          card: workType === 'card' ? (stored as StoredCardWork).card : undefined,
+        })
+      }
+
+      if (!canWriteWithSession(session)) {
+        return json({ error: 'Your pass has expired. Editing and deleting are locked.' }, 403)
+      }
+
+      if (request.method === 'PUT') {
+        let body: { bio?: unknown; card?: unknown }
+        try {
+          body = (await request.json()) as { bio?: unknown; card?: unknown }
+        } catch {
+          return json({ error: 'Invalid JSON request body.' }, 400)
+        }
+
+        if (workType === 'bio') {
+          const cleanBio = sanitizeBioInput(body.bio)
+          if (!cleanBio) return json({ error: 'Invalid Link-in-Bio data.' }, 400)
+          const next: StoredBioWork = { ...stored as StoredBioWork, bio: cleanBio, updatedAt: Date.now() }
+          await env.BIO_KV.put(key, JSON.stringify(next))
+        } else {
+          const cleanCard = sanitizeCardInput(body.card)
+          if (!cleanCard) return json({ error: 'Invalid Business Card data.' }, 400)
+          const next: StoredCardWork = { ...stored as StoredCardWork, card: cleanCard, updatedAt: Date.now() }
+          await env.BIO_KV.put(key, JSON.stringify(next))
+        }
+        return json({
+          type: workType,
+          slug,
+          url: `${url.origin}/${workType === 'bio' ? 'u' : 'c'}/${slug}`,
+        })
+      }
+
+      if (request.method === 'DELETE') {
+        await env.BIO_KV.delete(key)
+        let nextOwned = session.ownedWorks
+        if (codeRecord) {
+          nextOwned = codeRecord.ownedWorks.filter((w) => !(w.type === workType && w.slug === slug))
+          await env.BIO_KV.put(
+            `access:code:${codeRecord.code}`,
+            JSON.stringify({ ...codeRecord, ownedWorks: nextOwned }),
+          )
+        }
+        return json({ ok: true, usedWorks: nextOwned.length, ownedWorks: nextOwned })
+      }
+    }
+
+    // ---------- ADMIN ROUTES (ADMIN_KEY REQUIRED) ----------
+
+    if (pathname.startsWith('/api/admin/')) {
       const { session } = await resolveSession(request, env)
       if (session.tier !== 'admin') {
         return json({ error: 'Admin access required.' }, 403)
@@ -470,17 +845,20 @@ export default {
       }
 
       if (pathname === '/api/admin/codes' && request.method === 'GET') {
-        const codes = await listAllCodes(env.BIO_KV)
+        const rawCodes = await listByPrefix<AccessCodeRecord>(env.BIO_KV, 'access:code:')
+        const codes = rawCodes
+          .map((c) => normalizeCodeRecord(c.value))
+          .sort((a, b) => b.createdAt - a.createdAt)
         return json({ codes })
       }
 
       if (pathname === '/api/admin/codes' && request.method === 'POST') {
-        let body: { label?: string; tier?: PassTier; maxPages?: number; expiresInDays?: number | null }
+        let body: { label?: string; tier?: PassTier; quota?: number; expiresInDays?: number | null }
         try {
           body = (await request.json()) as {
             label?: string
             tier?: PassTier
-            maxPages?: number
+            quota?: number
             expiresInDays?: number | null
           }
         } catch {
@@ -489,21 +867,23 @@ export default {
 
         const label = String(body.label ?? '').trim().slice(0, 60) || 'Quadra Member'
         const tier: PassTier = body.tier === 'agency' ? 'agency' : 'pro'
-        const maxPages =
-          tier === 'agency' ? Math.max(2, Math.min(100, Math.round(Number(body.maxPages) || 10))) : 1
+        const defaultQuota = tier === 'agency' ? 20 : 2
+        const quota = Math.max(1, Math.min(200, Math.round(Number(body.quota) || defaultQuota)))
         const days = body.expiresInDays === null || body.expiresInDays === undefined ? null : Number(body.expiresInDays)
         const expiresAt = days && Number.isFinite(days) && days > 0 ? Date.now() + days * 86_400_000 : null
 
         const bytes = new Uint8Array(8)
         crypto.getRandomValues(bytes)
         const code = formatPassCodeFromBytes(bytes)
+        const codeId = await sha256Hex(code)
 
         const record: AccessCodeRecord = {
+          codeId,
           code,
           label,
           tier,
-          maxPages,
-          ownedSlugs: [],
+          quota,
+          ownedWorks: [],
           active: true,
           createdAt: Date.now(),
           expiresAt,
@@ -513,197 +893,61 @@ export default {
         return json({ code: record }, 201)
       }
 
-      const targetCode = normalizeAccessCode(pathname.slice('/api/admin/codes/'.length))
-      if (!targetCode) return json({ error: 'Code is required.' }, 400)
-      const kvKey = `access:code:${targetCode}`
+      if (pathname.startsWith('/api/admin/codes/')) {
+        const targetCode = normalizeAccessCode(pathname.slice('/api/admin/codes/'.length))
+        if (!targetCode) return json({ error: 'Code is required.' }, 400)
+        const kvKey = `access:code:${targetCode}`
 
-      if (request.method === 'PATCH') {
-        const raw = await env.BIO_KV.get(kvKey)
-        if (!raw) return json({ error: 'Code not found.' }, 404)
-        const record = JSON.parse(raw) as AccessCodeRecord
-        const patchBody = (await request.json().catch(() => ({}))) as { active?: boolean; maxPages?: number }
-        if (typeof patchBody.active === 'boolean') record.active = patchBody.active
-        if (typeof patchBody.maxPages === 'number' && record.tier === 'agency') {
-          record.maxPages = Math.max(2, Math.min(100, Math.round(patchBody.maxPages)))
+        if (request.method === 'PATCH') {
+          const raw = await env.BIO_KV.get(kvKey)
+          if (!raw) return json({ error: 'Code not found.' }, 404)
+          const record = normalizeCodeRecord(JSON.parse(raw) as AccessCodeRecord)
+          const patchBody = (await request.json().catch(() => ({}))) as {
+            active?: boolean
+            quota?: number
+            extendDays?: number | null
+          }
+          if (typeof patchBody.active === 'boolean') record.active = patchBody.active
+          if (typeof patchBody.quota === 'number') {
+            record.quota = Math.max(1, Math.min(200, Math.round(patchBody.quota)))
+          }
+          if (patchBody.extendDays === null) {
+            record.expiresAt = null
+          } else if (typeof patchBody.extendDays === 'number' && patchBody.extendDays > 0) {
+            const base = record.expiresAt && record.expiresAt > Date.now() ? record.expiresAt : Date.now()
+            record.expiresAt = base + patchBody.extendDays * 86_400_000
+          }
+          await env.BIO_KV.put(kvKey, JSON.stringify(record))
+          return json({ code: record })
         }
-        await env.BIO_KV.put(kvKey, JSON.stringify(record))
-        return json({ code: record })
+
+        if (request.method === 'DELETE') {
+          await env.BIO_KV.delete(kvKey)
+          return json({ ok: true })
+        }
       }
 
-      if (request.method === 'DELETE') {
-        await env.BIO_KV.delete(kvKey)
+      if (pathname === '/api/admin/works' && request.method === 'GET') {
+        const works = await listAllWorks(env.BIO_KV, url.origin)
+        return json({ works })
+      }
+
+      if (pathname.startsWith('/api/admin/works/') && request.method === 'DELETE') {
+        const parts = pathname.slice('/api/admin/works/'.length).split('/')
+        const workType = parts[0] as WorkType
+        const slug = normalizeSlug(parts[1] ?? '')
+        if ((workType !== 'bio' && workType !== 'card') || !isValidSlug(slug)) {
+          return json({ error: 'Invalid work identifier.' }, 400)
+        }
+        const key = `${workType}:${slug}`
+        const raw = await env.BIO_KV.get(key)
+        if (raw) {
+          const stored = JSON.parse(raw) as StoredWork
+          await env.BIO_KV.delete(key)
+          await removeWorkFromOwnerCode(env.BIO_KV, stored.ownerCodeId, workType, slug)
+        }
         return json({ ok: true })
       }
-    }
-
-    // Serve hosted Link-in-Bio HTML pages at /u/<slug> (always public!)
-    if (pathname.startsWith('/u/')) {
-      const slug = normalizeSlug(pathname.slice(3).replace(/\/+$/, ''))
-      if (!isValidSlug(slug)) {
-        return new Response(notFoundHtml(slug), {
-          status: 404,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' },
-        })
-      }
-      if (!env.BIO_KV) {
-        return json({ error: 'Hosted Link-in-Bio requires a BIO_KV namespace binding.' }, 503)
-      }
-      const raw = await env.BIO_KV.get(`bio:${slug}`)
-      if (!raw) {
-        return new Response(notFoundHtml(slug), {
-          status: 404,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' },
-        })
-      }
-      const record = JSON.parse(raw) as StoredBioRecord
-      const html = buildBioStandaloneHtml(record.bio)
-      return new Response(html, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
-        },
-      })
-    }
-
-    // Agency / Admin: load a managed page's JSON to edit it
-    if (pathname.startsWith('/api/bio/load/') && request.method === 'GET') {
-      if (!env.BIO_KV) return json({ error: 'BIO_KV not configured.' }, 503)
-      const { session, codeRecord } = await resolveSession(request, env)
-      const slug = normalizeSlug(pathname.slice('/api/bio/load/'.length))
-      const canLoad =
-        session.tier === 'admin' ||
-        (session.tier === 'agency' && Boolean(codeRecord?.ownedSlugs?.includes(slug)))
-      if (!canLoad) return json({ error: 'Unauthorized.' }, 403)
-      const raw = await env.BIO_KV.get(`bio:${slug}`)
-      if (!raw) return json({ error: 'Page not found.' }, 404)
-      const record = JSON.parse(raw) as StoredBioRecord
-      return json({ slug, bio: record.bio, url: `${url.origin}/u/${slug}` })
-    }
-
-    // API: Publish or update a Link-in-Bio page (Free, Pro, Agency, or Admin)
-    if (pathname === '/api/bio' && request.method === 'POST') {
-      if (!env.BIO_KV) {
-        return json({ error: 'BIO_KV namespace is not configured on this Worker yet.' }, 503)
-      }
-      const contentLength = Number(request.headers.get('content-length') ?? 0)
-      if (contentLength > MAX_PAYLOAD_BYTES) {
-        return json({ error: 'Payload is too large (max 512 KB). Try a smaller avatar photo.' }, 413)
-      }
-
-      let body: { slug?: string; editToken?: string; bio?: unknown }
-      try {
-        body = (await request.json()) as { slug?: string; editToken?: string; bio?: unknown }
-      } catch {
-        return json({ error: 'Invalid JSON request body.' }, 400)
-      }
-
-      const slug = normalizeSlug(String(body.slug ?? ''))
-      if (!isValidSlug(slug)) {
-        return json({ error: 'Slug must be 3–40 characters using lowercase letters, numbers, or hyphens.' }, 400)
-      }
-
-      const { session, codeRecord } = await resolveSession(request, env)
-      const allowPro = hasProFeatures(session.tier)
-
-      const cleanBio = sanitizeBioInput(body.bio, allowPro)
-      if (!cleanBio) {
-        return json({ error: 'Add a display name or at least one valid link before publishing.' }, 400)
-      }
-
-      const key = `bio:${slug}`
-      const existingRaw = await env.BIO_KV.get(key)
-      let editToken = typeof body.editToken === 'string' ? body.editToken.trim() : ''
-
-      const isAgencyOwner = Boolean(codeRecord && codeRecord.tier === 'agency' && codeRecord.ownedSlugs.includes(slug))
-      const canBypassEditToken = session.tier === 'admin' || isAgencyOwner
-
-      if (existingRaw) {
-        const existing = JSON.parse(existingRaw) as StoredBioRecord
-        if (!canBypassEditToken) {
-          if (!editToken || (await sha256Hex(editToken)) !== existing.editTokenHash) {
-            return json({ error: `The slug "/u/${slug}" is already claimed. Choose a different handle.` }, 409)
-          }
-        } else if (!editToken) {
-          editToken = generateToken()
-        }
-      } else {
-        if (session.tier === 'agency' && codeRecord) {
-          if (!canClaimAgencySlug('agency', codeRecord.ownedSlugs, codeRecord.maxPages, slug)) {
-            return json(
-              { error: `Agency limit reached (${codeRecord.ownedSlugs.length}/${codeRecord.maxPages} pages).` },
-              403,
-            )
-          }
-        }
-        editToken = generateToken()
-      }
-
-      const record: StoredBioRecord = {
-        bio: cleanBio,
-        editTokenHash: existingRaw
-          ? (JSON.parse(existingRaw) as StoredBioRecord).editTokenHash
-          : await sha256Hex(editToken),
-        ownerCode: codeRecord?.code,
-        updatedAt: Date.now(),
-      }
-      await env.BIO_KV.put(key, JSON.stringify(record))
-
-      let updatedSlugs = session.ownedSlugs
-      if (codeRecord && codeRecord.tier === 'agency' && !codeRecord.ownedSlugs.includes(slug)) {
-        updatedSlugs = [...codeRecord.ownedSlugs, slug]
-        await env.BIO_KV.put(
-          `access:code:${codeRecord.code}`,
-          JSON.stringify({ ...codeRecord, ownedSlugs: updatedSlugs }),
-        )
-      }
-
-      return json({
-        slug,
-        url: `${url.origin}/u/${slug}`,
-        editToken,
-        ownedSlugs: updatedSlugs,
-      })
-    }
-
-    // API: Delete / unpublish a hosted Link-in-Bio page
-    if (pathname.startsWith('/api/bio/') && request.method === 'DELETE') {
-      if (!env.BIO_KV) {
-        return json({ error: 'BIO_KV namespace is not configured.' }, 503)
-      }
-      const slug = normalizeSlug(pathname.slice('/api/bio/'.length))
-      if (!isValidSlug(slug)) {
-        return json({ error: 'Invalid slug.' }, 400)
-      }
-      const key = `bio:${slug}`
-      const existingRaw = await env.BIO_KV.get(key)
-      if (!existingRaw) {
-        return json({ ok: true })
-      }
-
-      const { session, codeRecord } = await resolveSession(request, env)
-      const isAgencyOwner = Boolean(codeRecord && codeRecord.tier === 'agency' && codeRecord.ownedSlugs.includes(slug))
-      const existing = JSON.parse(existingRaw) as StoredBioRecord
-      const token = (request.headers.get('x-edit-token') ?? '').trim()
-
-      if (session.tier !== 'admin' && !isAgencyOwner) {
-        if (!token || (await sha256Hex(token)) !== existing.editTokenHash) {
-          return json({ error: 'Unauthorized to unpublish this page.' }, 403)
-        }
-      }
-
-      await env.BIO_KV.delete(key)
-
-      let updatedSlugs = session.ownedSlugs
-      if (codeRecord && codeRecord.tier === 'agency' && codeRecord.ownedSlugs.includes(slug)) {
-        updatedSlugs = codeRecord.ownedSlugs.filter((s) => s !== slug)
-        await env.BIO_KV.put(
-          `access:code:${codeRecord.code}`,
-          JSON.stringify({ ...codeRecord, ownedSlugs: updatedSlugs }),
-        )
-      }
-
-      return json({ ok: true, ownedSlugs: updatedSlugs })
     }
 
     return env.ASSETS.fetch(request)

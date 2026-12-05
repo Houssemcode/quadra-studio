@@ -8,7 +8,7 @@ import type { PayloadResult } from './payload'
 
 export type CardTemplateId = 'minimal' | 'midnight' | 'split' | 'gradient' | 'swiss' | 'warm'
 export type CardOrientation = 'horizontal' | 'vertical'
-export type CardQrMode = 'vcard' | 'linkbio' | 'url'
+export type CardQrMode = 'vcard' | 'linkbio' | 'url' | 'hosted'
 
 export interface BusinessCardData {
   fullName: string
@@ -177,7 +177,19 @@ export function splitFullName(fullName: string): { firstName: string; lastName: 
   }
 }
 
-export function buildCardQrPayload(card: BusinessCardData, linkBioUrl = ''): PayloadResult {
+export function buildCardQrPayload(
+  card: BusinessCardData,
+  linkBioUrl = '',
+  hostedCardUrl = '',
+): PayloadResult {
+  if (card.qrMode === 'hosted') {
+    const target = hostedCardUrl.trim()
+    if (!target) {
+      return { value: '', problem: 'Publish this business card to /c/<slug> first, or choose vCard / URL.' }
+    }
+    return { value: target, problem: null }
+  }
+
   if (card.qrMode === 'linkbio') {
     const target = linkBioUrl.trim()
     if (!target) {
@@ -607,7 +619,7 @@ export function loadCardDraft(): BusinessCardData | null {
     if (merged.orientation !== 'horizontal' && merged.orientation !== 'vertical') {
       merged.orientation = 'horizontal'
     }
-    if (merged.qrMode !== 'vcard' && merged.qrMode !== 'linkbio' && merged.qrMode !== 'url') {
+    if (merged.qrMode !== 'vcard' && merged.qrMode !== 'linkbio' && merged.qrMode !== 'url' && merged.qrMode !== 'hosted') {
       merged.qrMode = 'vcard'
     }
     return merged
