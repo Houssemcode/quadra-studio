@@ -10,5 +10,5 @@
   }
   // Paste your 32-character KV Namespace ID from Cloudflare Dashboard
   // (Storage & Databases -> KV) or `npx wrangler kv namespace list`:
-  // ,"kv_namespaces": [{ "binding": "BIO_KV", "id": "PASTE_32_CHAR_NAMESPACE_ID_HERE" }]
+  // ,"kv_namespaces": [{ "binding": "BIO_KV", "id": "dad5ada331d9408587837a0360b6c568" }]
 }
