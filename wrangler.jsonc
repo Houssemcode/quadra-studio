@@ -1,0 +1,15 @@
+{
+  "name": "quadra",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-05",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/u/*"]
+  }
+  // To host user Link-in-Bio pages at /u/<slug>, create a KV namespace:
+  //   npx wrangler kv namespace create BIO_KV
+  // Then uncomment and paste your namespace id below:
+  // ,"kv_namespaces": [{ "binding": "BIO_KV", "id": "YOUR_KV_NAMESPACE_ID" }]
+}

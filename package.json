@@ -12,6 +12,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "deploy": "npm run build && npx wrangler deploy",
     "test": "tsx --test src/lib/*.test.ts"
   },
   "dependencies": {

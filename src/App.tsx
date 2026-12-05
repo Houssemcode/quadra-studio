@@ -4,6 +4,9 @@ import StylePanel from './components/StylePanel'
 import PreviewSheet from './components/PreviewSheet'
 import BatchPanel from './components/BatchPanel'
 import HistoryPanel from './components/HistoryPanel'
+import BusinessCardStudio from './components/BusinessCardStudio'
+import LinkBioStudio from './components/LinkBioStudio'
+import LinkBioPageView from './components/LinkBioPageView'
 import { DEFAULT_DATA, buildPayload, byteLength, capacityFor, fitsInQr } from './lib/payload'
 import type { DataByType, QrType } from './lib/payload'
 import { DEFAULT_STYLE, toSafetyInput } from './lib/style'
@@ -21,10 +24,49 @@ import {
   summarizeQrData,
 } from './lib/history'
 import type { SavedQrEntry } from './lib/history'
+import {
+  DEFAULT_BUSINESS_CARD,
+  loadCardDraft,
+  saveCardDraft,
+  splitFullName,
+} from './lib/businessCard'
+import type { BusinessCardData } from './lib/businessCard'
+import {
+  DEFAULT_LINK_BIO,
+  buildBioShareUrl,
+  clearPublishedBio,
+  decodeBioFromHash,
+  hasBioContent,
+  loadBioDraft,
+  loadPublishedBio,
+  sanitizeSafeUrl,
+  saveBioDraft,
+  savePublishedBio,
+} from './lib/linkBio'
+import type { LinkBioData, PublishedBioRecord } from './lib/linkBio'
+
+type WorkspaceMode = 'qr' | 'card' | 'bio'
+
+const WORKSPACES: { id: WorkspaceMode; label: string }[] = [
+  { id: 'qr', label: 'QR Studio' },
+  { id: 'card', label: 'Business Card' },
+  { id: 'bio', label: 'Link in Bio' },
+]
 
 export default function App() {
   const initialDraft = useMemo(() => loadDraft(), [])
+  const initialCard = useMemo(() => loadCardDraft(), [])
+  const initialBio = useMemo(() => loadBioDraft(), [])
+  const initialExternalBio = useMemo(
+    () => (typeof window !== 'undefined' ? decodeBioFromHash(window.location.hash) : null),
+    [],
+  )
 
+  const [workspace, setWorkspace] = useState<WorkspaceMode>('qr')
+  const [externalBioView, setExternalBioView] = useState<LinkBioData | null>(initialExternalBio)
+  const [liveBioPreview, setLiveBioPreview] = useState(false)
+
+  // QR Studio state
   const [type, setType] = useState<QrType>(() => initialDraft?.type ?? 'url')
   const [data, setData] = useState<DataByType>(() => initialDraft?.data ?? DEFAULT_DATA)
   const [style, setStyle] = useState<StyleState>(() => initialDraft?.style ?? DEFAULT_STYLE)
@@ -32,9 +74,39 @@ export default function App() {
   const [subcaption, setSubcaption] = useState<string>(() => initialDraft?.subcaption ?? '')
   const [history, setHistory] = useState<SavedQrEntry[]>(() => loadHistory())
 
+  // Business Card & Link-in-Bio state
+  const [card, setCard] = useState<BusinessCardData>(() => initialCard ?? DEFAULT_BUSINESS_CARD)
+  const [bio, setBio] = useState<LinkBioData>(() => initialBio ?? DEFAULT_LINK_BIO)
+  const [publishedBio, setPublishedBio] = useState<PublishedBioRecord | null>(() => loadPublishedBio())
+
+  const handlePublishedChange = useCallback((next: PublishedBioRecord | null) => {
+    setPublishedBio(next)
+    if (next) {
+      savePublishedBio(next)
+    } else {
+      clearPublishedBio()
+    }
+  }, [])
+
   useEffect(() => {
     saveDraft({ type, data, style, caption, subcaption })
   }, [type, data, style, caption, subcaption])
+
+  useEffect(() => {
+    saveCardDraft(card)
+  }, [card])
+
+  useEffect(() => {
+    saveBioDraft(bio)
+  }, [bio])
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setExternalBioView(decodeBioFromHash(window.location.hash))
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
 
   const patchData = useCallback(<T extends QrType>(t: T, patch: Partial<DataByType[T]>) => {
     setData((prev) => ({ ...prev, [t]: { ...prev[t], ...patch } }))
@@ -111,7 +183,7 @@ export default function App() {
     setSubcaption('github.com/Houssemcode')
   }, [])
 
-  const resetAll = useCallback(() => {
+  const resetAllQr = useCallback(() => {
     setType('url')
     setData(DEFAULT_DATA)
     setStyle(DEFAULT_STYLE)
@@ -119,15 +191,98 @@ export default function App() {
     setSubcaption('')
   }, [])
 
+  const linkBioShareUrl = useMemo(() => {
+    const custom = sanitizeSafeUrl(bio.customHostedUrl)
+    if (custom) return custom
+    if (publishedBio?.url) return publishedBio.url
+    if (!hasBioContent(bio) || typeof window === 'undefined') return ''
+    return buildBioShareUrl(bio, `${window.location.origin}${window.location.pathname}`)
+  }, [bio, publishedBio])
+
+  const openPayloadInQrStudio = useCallback(
+    (payloadText: string, label: string) => {
+      if (payloadText.startsWith('BEGIN:VCARD')) {
+        const { firstName, lastName } = splitFullName(card.fullName)
+        setType('vcard')
+        setData((prev) => ({
+          ...prev,
+          vcard: {
+            ...prev.vcard,
+            firstName,
+            lastName,
+            organization: card.company,
+            jobTitle: card.jobTitle,
+            mobile: card.phone,
+            email: card.email,
+            website: card.website,
+            city: card.location,
+            note: card.tagline,
+          },
+        }))
+        setCaption(label)
+        setSubcaption('Save contact')
+      } else {
+        setType('url')
+        setData((prev) => ({ ...prev, url: { url: payloadText } }))
+        setCaption(label)
+        setSubcaption('')
+      }
+      setWorkspace('qr')
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    },
+    [card],
+  )
+
+  const createBusinessCardFromBio = useCallback(() => {
+    setCard((prev) => ({
+      ...prev,
+      fullName: prev.fullName || bio.displayName,
+      jobTitle: prev.jobTitle || bio.headline,
+      company: prev.company || bio.contactOrg,
+      email: prev.email || bio.contactEmail || bio.socials.email || '',
+      phone: prev.phone || bio.contactPhone || '',
+      qrMode: 'linkbio',
+      backHeadline: prev.backHeadline || 'Scan for my links',
+    }))
+    setWorkspace('card')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [bio])
+
   const { theme, toggleTheme, isOnline, canInstall, promptInstall } = usePwaAndTheme()
   const hasReadyCode = Boolean(value && !problem)
-  const miniQrRef = useMiniQrCode(value, style, hasReadyCode)
+  const miniQrRef = useMiniQrCode(value, style, hasReadyCode && workspace === 'qr')
   const currentSummary = useMemo(() => summarizeQrData(type, data, caption), [type, data, caption])
 
+  // Public standalone Link-in-Bio page viewer (from #bio= share link or Live Preview button)
+  if (externalBioView) {
+    return (
+      <LinkBioPageView
+        bio={externalBioView}
+        mode="standalone"
+        onCloneToEditor={() => {
+          setBio(externalBioView)
+          setExternalBioView(null)
+          setWorkspace('bio')
+          window.history.replaceState(null, '', window.location.pathname + window.location.search)
+        }}
+      />
+    )
+  }
+
+  if (liveBioPreview) {
+    return (
+      <LinkBioPageView
+        bio={bio}
+        mode="standalone"
+        onBackToEditor={() => setLiveBioPreview(false)}
+      />
+    )
+  }
+
   return (
-    <div className="min-h-screen overflow-x-clip pb-24 lg:pb-0">
+    <div className={`min-h-screen overflow-x-clip ${workspace === 'qr' ? 'pb-24 lg:pb-0' : ''}`}>
       <header className="no-print sticky top-0 z-20 border-b border-line/80 bg-surface/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2.5 sm:px-6 sm:py-3.5">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-6 sm:py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <div
               aria-hidden="true"
@@ -145,7 +300,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <h1 className="font-display text-lg font-bold tracking-tight text-ink sm:text-2xl">Quadra</h1>
                 {isOnline ? (
-                  <span className="hidden rounded-full bg-brand-soft px-2.5 py-0.5 text-[11px] font-semibold text-brand sm:inline-block">
+                  <span className="hidden rounded-full bg-brand-soft px-2.5 py-0.5 text-[11px] font-semibold text-brand xl:inline-block">
                     100% Client-Side · Offline Ready
                   </span>
                 ) : (
@@ -158,13 +313,36 @@ export default function App() {
                   </span>
                 )}
               </div>
-              <p className="hidden text-xs text-muted sm:block">
-                Static QR codes that never expire · Nothing leaves your browser
+              <p className="hidden text-xs text-muted lg:block">
+                QR codes, print-ready business cards & link-in-bio pages · Nothing leaves your browser
               </p>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* Desktop Workspace Switcher */}
+          <nav
+            aria-label="Quadra workspace tools"
+            className="order-3 flex w-full gap-1 rounded-xl bg-subtle p-1 ring-1 ring-line/60 md:order-2 md:w-auto"
+          >
+            {WORKSPACES.map((w) => {
+              const active = w.id === workspace
+              return (
+                <button
+                  key={w.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => setWorkspace(w.id)}
+                  className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all md:flex-initial ${
+                    active ? 'bg-surface text-ink shadow-2xs ring-1 ring-line/80' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {w.label}
+                </button>
+              )
+            })}
+          </nav>
+
+          <div className="order-2 flex shrink-0 items-center gap-1.5 sm:gap-2 md:order-3">
             {canInstall && (
               <button
                 type="button"
@@ -174,22 +352,26 @@ export default function App() {
                 Install
               </button>
             )}
-            <button
-              type="button"
-              onClick={loadSampleQr}
-              className="rounded-lg border border-line bg-subtle/70 px-2.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:bg-surface hover:text-brand sm:px-3"
-            >
-              <span className="sm:hidden">Sample</span>
-              <span className="hidden sm:inline">Try sample QR</span>
-            </button>
-            <button
-              type="button"
-              onClick={resetAll}
-              className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-muted transition-colors hover:border-ink hover:text-ink sm:px-3"
-            >
-              <span className="sm:hidden">Reset</span>
-              <span className="hidden sm:inline">Start over</span>
-            </button>
+            {workspace === 'qr' && (
+              <>
+                <button
+                  type="button"
+                  onClick={loadSampleQr}
+                  className="rounded-lg border border-line bg-subtle/70 px-2.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:bg-surface hover:text-brand sm:px-3"
+                >
+                  <span className="sm:hidden">Sample</span>
+                  <span className="hidden sm:inline">Try sample QR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={resetAllQr}
+                  className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-muted transition-colors hover:border-ink hover:text-ink sm:px-3"
+                >
+                  <span className="sm:hidden">Reset</span>
+                  <span className="hidden sm:inline">Start over</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={toggleTheme}
@@ -212,105 +394,136 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-6xl grid-cols-[minmax(0,1fr)] items-start gap-5 px-3 py-5 sm:gap-6 sm:px-6 sm:py-8 lg:grid-cols-[minmax(0,1fr)_23rem] lg:gap-8">
-        <div className="no-print min-w-0 space-y-5 sm:space-y-6 lg:col-start-1 lg:row-start-1">
-          <ContentForm
-            type={type}
-            data={data}
-            payloadValue={value}
-            errorCorrection={style.errorCorrection}
-            onTypeChange={setType}
-            onPatch={patchData}
-          />
-          <StylePanel
-            style={style}
-            caption={caption}
-            subcaption={subcaption}
-            onCaptionChange={setCaption}
-            onSubcaptionChange={setSubcaption}
-            onPatch={patchStyle}
-            onReset={() => {
-              setStyle(DEFAULT_STYLE)
-              setCaption('')
-              setSubcaption('')
-            }}
-          />
-          <BatchPanel style={style} defaultTitle={caption} subcaption={subcaption} />
-          <HistoryPanel
-            entries={history}
-            onSelect={handleSelectHistory}
-            onRemove={handleRemoveHistory}
-            onClear={handleClearHistory}
-          />
-        </div>
-
-        <div className="min-w-0 lg:sticky lg:top-6 lg:col-start-2 lg:row-start-1">
-          <PreviewSheet
-            value={value}
-            problem={problem}
-            style={style}
-            warnings={warnings}
-            fileBase={`qr-${type}`}
-            caption={caption}
-            subcaption={subcaption}
-            onCaptionChange={setCaption}
-            onSubcaptionChange={setSubcaption}
-            onRecordHistory={recordHistory}
-          />
-        </div>
-      </main>
-
-      {/* Sticky mobile dock with live mini QR thumbnail so phone users see changes in real time */}
-      <div className="no-print fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface/95 px-3 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] shadow-[0_-4px_20px_rgba(17,20,38,0.1)] backdrop-blur-md lg:hidden">
-        <div className="mx-auto flex max-w-lg items-center justify-between gap-2.5">
-          <a href="#preview-sheet" className="flex min-w-0 flex-1 items-center gap-2.5">
-            <div
-              className={`flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-lg ring-1 ring-line ${
-                hasReadyCode ? 'bg-white' : 'bg-subtle opacity-70'
-              }`}
-            >
-              <div
-                ref={miniQrRef}
-                aria-hidden="true"
-                className={`qr-slot size-full ${hasReadyCode ? '' : 'hidden'}`}
+      {workspace === 'qr' && (
+        <>
+          <main className="mx-auto grid max-w-6xl grid-cols-[minmax(0,1fr)] items-start gap-5 px-3 py-5 sm:gap-6 sm:px-6 sm:py-8 lg:grid-cols-[minmax(0,1fr)_23rem] lg:gap-8">
+            <div className="no-print min-w-0 space-y-5 sm:space-y-6 lg:col-start-1 lg:row-start-1">
+              <ContentForm
+                type={type}
+                data={data}
+                payloadValue={value}
+                errorCorrection={style.errorCorrection}
+                onTypeChange={setType}
+                onPatch={patchData}
               />
-              {!hasReadyCode && (
-                <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" className="text-muted" fill="currentColor">
-                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="14" width="3" height="3" />
-                </svg>
-              )}
+              <StylePanel
+                style={style}
+                caption={caption}
+                subcaption={subcaption}
+                onCaptionChange={setCaption}
+                onSubcaptionChange={setSubcaption}
+                onPatch={patchStyle}
+                onReset={() => {
+                  setStyle(DEFAULT_STYLE)
+                  setCaption('')
+                  setSubcaption('')
+                }}
+              />
+              <BatchPanel style={style} defaultTitle={caption} subcaption={subcaption} />
+              <HistoryPanel
+                entries={history}
+                onSelect={handleSelectHistory}
+                onRemove={handleRemoveHistory}
+                onClear={handleClearHistory}
+              />
             </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  className={`size-2 shrink-0 rounded-full ${hasReadyCode ? 'bg-ok' : 'bg-line'}`}
-                />
-                <p className="truncate text-xs font-semibold text-ink">
-                  {hasReadyCode ? currentSummary : 'Step 1: Enter content above'}
-                </p>
-              </div>
-              <p className="truncate text-[11px] text-muted">
-                {hasReadyCode ? 'Live preview · Tap to export PNG/SVG' : problem ?? 'Waiting for input'}
-              </p>
+
+            <div className="min-w-0 lg:sticky lg:top-6 lg:col-start-2 lg:row-start-1">
+              <PreviewSheet
+                value={value}
+                problem={problem}
+                style={style}
+                warnings={warnings}
+                fileBase={`qr-${type}`}
+                caption={caption}
+                subcaption={subcaption}
+                onCaptionChange={setCaption}
+                onSubcaptionChange={setSubcaption}
+                onRecordHistory={recordHistory}
+              />
             </div>
-          </a>
-          <a
-            href="#preview-sheet"
-            className="shrink-0 rounded-xl bg-brand px-3.5 py-2.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-brand-deep active:scale-95"
-          >
-            Export ↓
-          </a>
-        </div>
-      </div>
+          </main>
+
+          {/* Sticky mobile dock with live mini QR thumbnail so phone users see changes in real time */}
+          <div className="no-print fixed inset-x-0 bottom-0 z-30 border-t border-line bg-surface/95 px-3 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] shadow-[0_-4px_20px_rgba(17,20,38,0.1)] backdrop-blur-md lg:hidden">
+            <div className="mx-auto flex max-w-lg items-center justify-between gap-2.5">
+              <a href="#preview-sheet" className="flex min-w-0 flex-1 items-center gap-2.5">
+                <div
+                  className={`flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-lg ring-1 ring-line ${
+                    hasReadyCode ? 'bg-white' : 'bg-subtle opacity-70'
+                  }`}
+                >
+                  <div
+                    ref={miniQrRef}
+                    aria-hidden="true"
+                    className={`qr-slot size-full ${hasReadyCode ? '' : 'hidden'}`}
+                  />
+                  {!hasReadyCode && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" className="text-muted" fill="currentColor">
+                      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                      <rect x="14" y="14" width="3" height="3" />
+                    </svg>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className={`size-2 shrink-0 rounded-full ${hasReadyCode ? 'bg-ok' : 'bg-line'}`}
+                    />
+                    <p className="truncate text-xs font-semibold text-ink">
+                      {hasReadyCode ? currentSummary : 'Step 1: Enter content above'}
+                    </p>
+                  </div>
+                  <p className="truncate text-[11px] text-muted">
+                    {hasReadyCode ? 'Live preview · Tap to export PNG/SVG' : problem ?? 'Waiting for input'}
+                  </p>
+                </div>
+              </a>
+              <a
+                href="#preview-sheet"
+                className="shrink-0 rounded-xl bg-brand px-3.5 py-2.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-brand-deep active:scale-95"
+              >
+                Export ↓
+              </a>
+            </div>
+          </div>
+        </>
+      )}
+
+      {workspace === 'card' && (
+        <main>
+          <BusinessCardStudio
+            card={card}
+            linkBioShareUrl={linkBioShareUrl}
+            onChange={setCard}
+            onOpenInQrStudio={openPayloadInQrStudio}
+            onGoToLinkBio={() => setWorkspace('bio')}
+          />
+        </main>
+      )}
+
+      {workspace === 'bio' && (
+        <main>
+          <LinkBioStudio
+            bio={bio}
+            shareUrl={linkBioShareUrl}
+            published={publishedBio}
+            onPublishedChange={handlePublishedChange}
+            onChange={setBio}
+            onPreviewFullScreen={() => setLiveBioPreview(true)}
+            onOpenInQrStudio={openPayloadInQrStudio}
+            onCreateBusinessCardFromBio={createBusinessCardFromBio}
+          />
+        </main>
+      )}
 
       <footer className="no-print mx-auto max-w-6xl border-t border-line/70 px-4 py-8 text-xs text-muted sm:px-6 sm:text-sm">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <p>
-            These codes are static. They hold your content directly, so they never expire and nothing can switch them off.
+            100% static and client-side. Your QR codes, business cards and link-in-bio pages stay in your browser.
           </p>
           <p className="shrink-0">
             Created by{' '}

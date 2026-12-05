@@ -1,7 +1,7 @@
-# Quadra: a free QR code generator that runs in the browser
+# Quadra: QR codes, business cards & link-in-bio in the browser
 
 Make QR codes for links, text, WiFi, contacts, email, phone, SMS, WhatsApp, map locations, calendar events, SEPA/PayPal/UPI payments, crypto wallets, social profiles, app store downloads, and video meetings.
-Style them (colors, gradients, dot and corner shapes, logo, custom titles and CTA frames), copy them directly to clipboard, print clean sheets, or generate batch codes in bulk from CSV to ZIP.
+Design double-sided **business cards** with embedded smart QR codes (600 DPI PNG, vector SVG, and ZIP print packs) and build **link-in-bio pages** with instant `#bio=` shareable URLs, `.vcf` contact cards, QR codes, and standalone `index.html` exports.
 
 Everything runs in the visitor's browser. There is no backend and no database, so it can be hosted for free as static files
 and it never sleeps. The codes are static: they hold the content directly, so they never expire.
@@ -17,23 +17,35 @@ npm test         # unit tests for the QR content and the scan checks
 npm run build    # type-checks, then writes the site to dist/
 ```
 
-## Deploy to Cloudflare Pages (free)
+## Deploy to Cloudflare Workers (free)
+
+This repository includes `wrangler.jsonc` configured for **Cloudflare Workers Static Assets** (`./dist` with SPA fallback and `public/_headers`).
 
 Option A, from GitHub (updates on every push):
 
 1. Push this folder to a GitHub repository.
-2. In the Cloudflare dashboard open Workers & Pages, create a Pages project, and connect the repository.
-3. Build command: `npm run build`. Build output directory: `dist`. Node version is pinned to 22 by `.node-version`.
-4. Save and deploy. You get a `*.pages.dev` address. You can add your own domain later in the project settings.
+2. In the Cloudflare dashboard open **Workers & Pages**, create a **Worker** connected to your repository.
+3. Build command: `npm run build`. Deploy command: `npx wrangler deploy`. Node version is pinned to 22 by `.node-version`.
+4. Save and deploy. You get a `*.workers.dev` address, and you can attach a custom domain in **Settings → Domains & Routes**.
 
 Option B, direct upload from your computer:
 
 ```bash
-npm run build
-npx wrangler pages deploy dist --project-name quadra
+npx wrangler login   # first time only
+npm run deploy       # runs type-check, Vite build, and wrangler deploy
 ```
 
 `public/_headers` adds basic security headers and long caching for the built files.
+
+### Optional: Host `/u/<slug>` Link-in-Bio pages on Cloudflare Workers KV
+
+The Worker entry point (`worker/index.ts`) can also host users' Link-in-Bio pages at short `/u/<slug>` URLs using Cloudflare Workers KV:
+
+```bash
+npx wrangler kv namespace create BIO_KV
+```
+
+Copy the returned `id`, uncomment the `kv_namespaces` block in `wrangler.jsonc`, and run `npm run deploy`. Users can then publish, update, and unpublish `/u/their-name` directly from the **Link in Bio → Share, HTML & QR** tab.
 
 ## Where things are
 
